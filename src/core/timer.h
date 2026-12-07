@@ -6,20 +6,20 @@ namespace vpbr{
     public:
         void start();
         void tick();
-        float getDeltaTime() const{ 
-            return deltaTime; 
+        float getDeltaTime() const{
+            return deltaTime;
         }
         float getTotalTime() const{
-            return totalTime; 
+            return totalTime;
         }
-        float getFPS() const{ 
-            return deltaTime > 0.0f ? 1.0f / deltaTime : 0.0f; 
+        float getFPS() const{
+            return deltaTime > 0.0f ? 1.0f / deltaTime : 0.0f;
         }
     private:
-        using Clock = std::chrono::high_resolution_clock;
+        using Clock = std::chrono::steady_clock;
         Clock::time_point startTime;
         Clock::time_point lastTime;
         float deltaTime = 0.0f;
         float totalTime = 0.0f;
     };
-} 
+}
