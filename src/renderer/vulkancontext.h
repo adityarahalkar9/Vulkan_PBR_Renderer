@@ -6,12 +6,14 @@
 #include <SDL3/SDL_vulkan.h>
 #include <vector>
 #include <string>
+#include <atomic>
 
 namespace vpbr {
 
     class VulkanContext {
     public:
-        void init(SDL_Window* window);
+        void init(SDL_Window* window, bool requireValidation = false);
+        std::atomic<unsigned> validationErrors{0};
         void cleanup();
         void waitIdle();
 
@@ -44,7 +46,7 @@ namespace vpbr {
                                    VkQueue queue = VK_NULL_HANDLE);
 
     private:
-        void createInstance();
+        void createInstance(bool requireValidation);
         void setupDebugMessenger();
         void createSurface(SDL_Window* window);
         void pickPhysicalDevice();

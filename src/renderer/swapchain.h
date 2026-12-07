@@ -3,6 +3,7 @@
 #include <vulkan/vulkan.h>
 #include <vk_mem_alloc.h>
 #include <vector>
+#include "core/options.h"
 
 namespace vpbr {
 
@@ -16,6 +17,8 @@ namespace vpbr {
 
         VkSwapchainKHR swapchain = VK_NULL_HANDLE;
         VkFormat imageFormat = VK_FORMAT_B8G8R8A8_SRGB;
+        Presentation preferredMode = Presentation::Mailbox;
+        bool canCapture = false;
         VkExtent2D extent = {};
 
         std::vector<VkImage> images;
@@ -25,6 +28,8 @@ namespace vpbr {
         VmaAllocation depthAllocation = VK_NULL_HANDLE;
         VkImageView depthImageView = VK_NULL_HANDLE;
         VkFormat depthFormat = VK_FORMAT_D32_SFLOAT;
+
+        static bool supportsColorFormat(const VkSurfaceFormatKHR& f);
 
     private:
         void createSwapchain(VulkanContext& ctx, uint32_t width, uint32_t height);

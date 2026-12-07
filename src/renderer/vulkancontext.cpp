@@ -2,6 +2,7 @@
 #include <vk_mem_alloc.h>
 
 #include "renderer/vulkancontext.h"
+#include "renderer/swapchain.h"
 #include "utils/logger.h"
 #include "utils/vulkanutils.h"
 
@@ -18,9 +19,10 @@ namespace vpbr {
             VkDebugUtilsMessageSeverityFlagBitsEXT severity,
             VkDebugUtilsMessageTypeFlagsEXT,
             const VkDebugUtilsMessengerCallbackDataEXT* pCallbackData,
-            void*)
+            void* user)
         {
             if(severity >= VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) {
+                if(user) static_cast<VulkanContext*>(user)->validationErrors.fetch_add(1, std::memory_order_relaxed);
                 LOG_ERROR("Vulkan: %s", pCallbackData->pMessage);
             }
             else if(severity >= VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT) {
@@ -42,9 +44,14 @@ namespace vpbr {
 
     } // namespace
 
-    void VulkanContext::init(SDL_Window* window) {
+    void VulkanContext::init(SDL_Window* window, bool requireValidation) {
         LOG_INFO("Initializing Vulkan...");
-        createInstance();
+#ifdef NDEBUG
+        enableValidationLayers = requireValidation;
+#endif
+        if(requireValidation && !checkValidationLayerSupport())
+            throw std::runtime_error("VK_LAYER_KHRONOS_validation is required");
+        createInstance(requireValidation);
         setupDebugMessenger();
         createSurface(window);
         pickPhysicalDevice();
@@ -96,7 +103,7 @@ namespace vpbr {
         }
     }
 
-    void VulkanContext::createInstance() {
+    void VulkanContext::createInstance(bool requireValidation) {
         if(enableValidationLayers && !checkValidationLayerSupport()) {
             LOG_WARN("Validation layers not available, disabling.");
             enableValidationLayers = false;
@@ -115,15 +122,34 @@ namespace vpbr {
         ci.pApplicationInfo = &appInfo;
 
         auto extensions = getRequiredExtensions();
+        if(requireValidation) extensions.push_back(VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME);
+        uint32_t extensionCount{};
+        VK_CHECK(vkEnumerateInstanceExtensionProperties(nullptr, &extensionCount, nullptr), "Instance extensions");
+        std::vector<VkExtensionProperties> available(extensionCount);
+        VK_CHECK(vkEnumerateInstanceExtensionProperties(nullptr, &extensionCount, available.data()), "Instance extensions");
+        for(const auto& ext : available) {
+            if(std::strcmp(ext.extensionName, VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME) == 0) {
+                if(std::none_of(extensions.begin(), extensions.end(), [](const char* name) {
+                    return std::strcmp(name, VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME) == 0;
+                                })) extensions.push_back(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
+                ci.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+            }
+        }
         ci.enabledExtensionCount = static_cast<uint32_t>(extensions.size());
         ci.ppEnabledExtensionNames = extensions.data();
+        VkValidationFeatureEnableEXT sync = VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT;
+        VkValidationFeaturesEXT validation{VK_STRUCTURE_TYPE_VALIDATION_FEATURES_EXT};
+        validation.enabledValidationFeatureCount = 1;
+        validation.pEnabledValidationFeatures = &sync;
 
         VkDebugUtilsMessengerCreateInfoEXT debugCI{};
         if(enableValidationLayers) {
             ci.enabledLayerCount = static_cast<uint32_t>(validationLayers.size());
             ci.ppEnabledLayerNames = validationLayers.data();
             populateDebugMessengerCreateInfo(debugCI);
+            debugCI.pUserData = this;
             ci.pNext = &debugCI;
+            if(requireValidation) debugCI.pNext = &validation;
         }
 
         VK_CHECK(vkCreateInstance(&ci, nullptr, &instance), "Failed to create instance");
@@ -135,6 +161,7 @@ namespace vpbr {
 
         VkDebugUtilsMessengerCreateInfoEXT ci{};
         populateDebugMessengerCreateInfo(ci);
+        ci.pUserData = this;
 
         auto func = (PFN_vkCreateDebugUtilsMessengerEXT)
             vkGetInstanceProcAddr(instance, "vkCreateDebugUtilsMessengerEXT");
@@ -166,6 +193,8 @@ namespace vpbr {
             VkPhysicalDeviceProperties props;
             vkGetPhysicalDeviceProperties(dev, &props);
 
+            if(props.apiVersion < VK_API_VERSION_1_3) continue;
+
             uint32_t qFamilyCount = 0;
             vkGetPhysicalDeviceQueueFamilyProperties(dev, &qFamilyCount, nullptr);
             std::vector<VkQueueFamilyProperties> qFamilies(qFamilyCount);
@@ -193,6 +222,18 @@ namespace vpbr {
                 }
             }
             if(!hasSwapchain) continue;
+            uint32_t formatCount{}, modeCount{};
+            VK_CHECK(vkGetPhysicalDeviceSurfaceFormatsKHR(dev, surface, &formatCount, nullptr), "Surface formats");
+            VK_CHECK(vkGetPhysicalDeviceSurfacePresentModesKHR(dev, surface, &modeCount, nullptr), "Present modes");
+            if(!formatCount || !modeCount) continue;
+            std::vector<VkSurfaceFormatKHR> formats(formatCount);
+            VK_CHECK(vkGetPhysicalDeviceSurfaceFormatsKHR(dev, surface, &formatCount, formats.data()), "Surface formats");
+            if(std::none_of(formats.begin(), formats.end(), Swapchain::supportsColorFormat)) continue;
+            VkFormatProperties fp{};
+            vkGetPhysicalDeviceFormatProperties(dev, VK_FORMAT_R16G16B16A16_SFLOAT, &fp);
+            constexpr auto probeFeatures = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+                VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+            if((fp.optimalTilingFeatures & probeFeatures) != probeFeatures) continue;
 
             int score = 10;
             if(props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) score += 1000;
@@ -260,10 +301,17 @@ namespace vpbr {
         }
 
         VkPhysicalDeviceFeatures features{};
-        features.samplerAnisotropy = VK_TRUE;
-        features.fillModeNonSolid = VK_TRUE;
 
         std::vector<const char*> deviceExtensions = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+
+        uint32_t extensionCount{};
+        VK_CHECK(vkEnumerateDeviceExtensionProperties(physicalDevice, nullptr, &extensionCount, nullptr), "Device extensions");
+        std::vector<VkExtensionProperties> available(extensionCount);
+        VK_CHECK(vkEnumerateDeviceExtensionProperties(physicalDevice, nullptr, &extensionCount, available.data()), "Device extensions");
+        for(const auto& ext : available) {
+            if(std::strcmp(ext.extensionName, "VK_KHR_portability_subset") == 0)
+                deviceExtensions.push_back("VK_KHR_portability_subset");
+        }
 
         VkDeviceCreateInfo ci{};
         ci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -373,6 +421,7 @@ namespace vpbr {
         Uint32 sdlCount = 0;
         char const* const* sdlExts = SDL_Vulkan_GetInstanceExtensions(&sdlCount);
 
+        if(!sdlExts) throw std::runtime_error(SDL_GetError());
         std::vector<const char*> extensions;
         for(Uint32 i = 0; i < sdlCount; i++) {
             extensions.push_back(sdlExts[i]);

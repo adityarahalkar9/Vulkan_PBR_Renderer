@@ -1,6 +1,7 @@
 #pragma once
 
 #include <string>
+#include <span>
 #include <cstdint>
 
 #include <vulkan/vulkan.h>
@@ -17,6 +18,8 @@ namespace vpbr {
                                      VulkanContext& ctx,
                                      VkFormat format = VK_FORMAT_R8G8B8A8_SRGB);
 
+        static void loadEncoded(std::span<const unsigned char> bytes, Image& image,
+                                VulkanContext& ctx, VkFormat format, const Sampling& sampling);
         static bool loadFromFile(const std::string& path, Image& image,
                                  VulkanContext& ctx,
                                  VkFormat format = VK_FORMAT_R8G8B8A8_SRGB);

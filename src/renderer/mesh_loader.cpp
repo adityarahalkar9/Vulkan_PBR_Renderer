@@ -2,6 +2,9 @@
 #include "utils/logger.h"
 
 #include <cmath>
+#include <cstring>
+#include "utils/vulkanutils.h"
+#include <stdexcept>
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -50,7 +53,6 @@ namespace vpbr {
                                               });
             };
 
-        glm::vec3 n(0.0f);
         addFace(glm::vec3(0, 0, 1), glm::vec3(0, 1, 0), glm::vec3(1, 0, 0));
         addFace(glm::vec3(0, 0, -1), glm::vec3(0, 1, 0), glm::vec3(-1, 0, 0));
         addFace(glm::vec3(1, 0, 0), glm::vec3(0, 1, 0), glm::vec3(0, 0, -1));
@@ -58,7 +60,6 @@ namespace vpbr {
         addFace(glm::vec3(0, 1, 0), glm::vec3(0, 0, -1), glm::vec3(1, 0, 0));
         addFace(glm::vec3(0, -1, 0), glm::vec3(0, 0, 1), glm::vec3(1, 0, 0));
 
-        (void)n;
         return {vertices, indices};
     }
 
@@ -70,14 +71,14 @@ namespace vpbr {
 
         Vertex v;
         v.normal = glm::vec3(0.0f, 1.0f, 0.0f);
-        v.tangent = glm::vec4(1.0f, 0.0f, 0.0f, 1.0f);
+        v.tangent = glm::vec4(1.0f, 0.0f, 0.0f, -1.0f);
 
         v.position = glm::vec3(-h, 0.0f, -h); v.texCoord = glm::vec2(0, 0); vertices.push_back(v);
         v.position = glm::vec3(h, 0.0f, -h); v.texCoord = glm::vec2(1, 0); vertices.push_back(v);
         v.position = glm::vec3(h, 0.0f, h); v.texCoord = glm::vec2(1, 1); vertices.push_back(v);
         v.position = glm::vec3(-h, 0.0f, h); v.texCoord = glm::vec2(0, 1); vertices.push_back(v);
 
-        indices = {0, 1, 2, 0, 2, 3};
+        indices = {0, 2, 1, 0, 3, 2};
         return {vertices, indices};
     }
 
@@ -86,6 +87,8 @@ namespace vpbr {
         std::vector<Vertex> vertices;
         std::vector<uint32_t> indices;
 
+        if(!std::isfinite(radius) || radius <= 0 || segments < 3 || segments > 1024)
+            throw std::invalid_argument("Invalid sphere dimensions");
         const uint32_t latSegs = segments;
         const uint32_t lonSegs = segments;
 
@@ -107,8 +110,8 @@ namespace vpbr {
                     static_cast<float>(lon) / lonSegs,
                     1.0f - static_cast<float>(lat) / latSegs);
 
-                glm::vec3 tangent = glm::normalize(glm::cross(glm::vec3(0, 1, 0), v.normal));
-                v.tangent = glm::vec4(tangent, 1.0f);
+                glm::vec3 tangent = glm::vec3(-std::sin(phi), 0, std::cos(phi));
+                v.tangent = glm::vec4(tangent, -1.0f);
                 vertices.push_back(v);
             }
         }
@@ -118,13 +121,8 @@ namespace vpbr {
                 uint32_t first = (lat * (lonSegs + 1)) + lon;
                 uint32_t second = first + lonSegs + 1;
 
-                indices.push_back(first);
-                indices.push_back(second);
-                indices.push_back(first + 1);
-
-                indices.push_back(second);
-                indices.push_back(second + 1);
-                indices.push_back(first + 1);
+                if(lat != 0) indices.insert(indices.end(), {first, first + 1, second});
+                if(lat + 1 != latSegs) indices.insert(indices.end(), {second, first + 1, second + 1});
             }
         }
 
@@ -135,6 +133,9 @@ namespace vpbr {
                                 const std::vector<Vertex>& vertices,
                                 const std::vector<uint32_t>& indices)
     {
+        if(vertices.empty() || indices.empty() || indices.size() > UINT32_MAX || vertices.size() > UINT32_MAX)
+            throw std::invalid_argument("Invalid mesh size");
+        for(const auto& vertex : vertices) mesh.bounds.include(vertex.position);
         mesh.vertexCount = static_cast<uint32_t>(vertices.size());
         mesh.indexCount = static_cast<uint32_t>(indices.size());
 
@@ -144,41 +145,31 @@ namespace vpbr {
                                  VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                                  VMA_MEMORY_USAGE_GPU_ONLY);
 
-        {
-            Buffer staging;
-            staging.create(ctx.allocator, vertexSize,
-                           VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                           VMA_MEMORY_USAGE_CPU_ONLY);
-            staging.upload(ctx.allocator, vertices.data(), vertexSize);
-
-            VkCommandBuffer cmd = ctx.beginSingleTimeCommands();
-            VkBufferCopy region{};
-            region.size = vertexSize;
-            vkCmdCopyBuffer(cmd, staging.buffer, mesh.vertexBuffer.buffer, 1, &region);
-            ctx.endSingleTimeCommands(cmd);
-            staging.destroy(ctx.allocator);
-        }
-
         VkDeviceSize indexSize = sizeof(uint32_t) * indices.size();
         mesh.indexBuffer.create(ctx.allocator, indexSize,
                                 VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
                                 VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                                 VMA_MEMORY_USAGE_GPU_ONLY);
 
-        {
-            Buffer staging;
-            staging.create(ctx.allocator, indexSize,
-                           VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                           VMA_MEMORY_USAGE_CPU_ONLY);
-            staging.upload(ctx.allocator, indices.data(), indexSize);
+        Buffer staging;
+        staging.create(ctx.allocator, vertexSize + indexSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VMA_MEMORY_USAGE_CPU_ONLY);
+        auto* dst = static_cast<std::byte*>(staging.map(ctx.allocator));
+        std::memcpy(dst, vertices.data(), static_cast<size_t>(vertexSize));
+        std::memcpy(dst + vertexSize, indices.data(), static_cast<size_t>(indexSize));
+        VkResult flushed = vmaFlushAllocation(ctx.allocator, staging.allocation, 0, staging.size);
+        staging.unmap(ctx.allocator);
+        VK_CHECK(flushed, "Mesh staging upload");
 
-            VkCommandBuffer cmd = ctx.beginSingleTimeCommands();
-            VkBufferCopy region{};
-            region.size = indexSize;
-            vkCmdCopyBuffer(cmd, staging.buffer, mesh.indexBuffer.buffer, 1, &region);
-            ctx.endSingleTimeCommands(cmd);
-            staging.destroy(ctx.allocator);
-        }
+        auto cmd = ctx.beginSingleTimeCommands();
+        VkBufferCopy vertexCopy{0, 0, vertexSize}, indexCopy{vertexSize, 0, indexSize};
+        vkCmdCopyBuffer(cmd, staging.buffer, mesh.vertexBuffer.buffer, 1, &vertexCopy);
+        vkCmdCopyBuffer(cmd, staging.buffer, mesh.indexBuffer.buffer, 1, &indexCopy);
+        VkMemoryBarrier ready{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        ready.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        ready.dstAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT,
+                             0, 1, &ready, 0, nullptr, 0, nullptr);
+        ctx.endSingleTimeCommands(cmd);
     }
 
 } // namespace vpbr

@@ -4,6 +4,9 @@
 #include <vk_mem_alloc.h>
 #include <glm/glm.hpp>
 #include <vector>
+#include "core/options.h"
+#include "renderer/environment.h"
+#include "renderer/gpu_timer.h"
 
 #include "renderer/swapchain.h"
 #include "renderer/vulkancontext.h"
@@ -16,12 +19,17 @@ namespace vpbr {
 
     class Renderer {
     public:
-        void init(VulkanContext& ctx, Swapchain& swapchain, Scene& scene);
+        void init(VulkanContext& ctx, Swapchain& swapchain, Scene& scene, const Options& options);
         void cleanup(VulkanContext& ctx);
         void recreateSwapchain(VulkanContext& ctx, Swapchain& swapchain,
                                uint32_t width, uint32_t height);
         void update(Scene& scene, float deltaTime);
-        void drawFrame(VulkanContext& ctx, Swapchain& swapchain, Scene& scene);
+        bool drawFrame(VulkanContext& ctx, Swapchain& swapchain, Scene& scene, const std::filesystem::path* capture = nullptr);
+        bool needsResize() const { return framebufferResized; }
+        unsigned visibleMeshes() const { return visibleCount; }
+        const char* viewName() const;
+        const GpuTimer& gpuTiming() const { return gpuTimer; }
+        float exposureEV() const { return exposureStops; }
         void handleInput(const SDL_Event& event, Camera& camera);
 
     private:
@@ -34,10 +42,10 @@ namespace vpbr {
         void createShadowPipeline(VulkanContext& ctx);
         void createFramebuffers(VulkanContext& ctx, Swapchain& swapchain);
         void createUniformBuffers(VulkanContext& ctx, size_t imageCount);
-        void createDescriptorPool(VulkanContext& ctx, size_t imageCount);
+        void createDescriptorPool(VulkanContext& ctx, size_t frameCount, size_t materials);
         void createGlobalDescriptorSets(VulkanContext& ctx, size_t imageCount);
-        void createShadowSamplerDescriptorSet(VulkanContext& ctx);
-        void createShadowPassDescriptorSet(VulkanContext& ctx);
+        void createLightingDescriptorSet(VulkanContext& ctx);
+
         void createMaterialDescriptorSets(VulkanContext& ctx, Scene& scene);
         void createCommandBuffers(VulkanContext& ctx);
         void createSyncObjects(VulkanContext& ctx);
@@ -55,8 +63,7 @@ namespace vpbr {
         // Descriptor layouts
         VkDescriptorSetLayout globalSetLayout = VK_NULL_HANDLE;
         VkDescriptorSetLayout materialSetLayout = VK_NULL_HANDLE;
-        VkDescriptorSetLayout shadowSamplerSetLayout = VK_NULL_HANDLE;
-        VkDescriptorSetLayout shadowPassSetLayout = VK_NULL_HANDLE;
+        VkDescriptorSetLayout lightingSetLayout = VK_NULL_HANDLE;
 
         // Pipelines
         VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
@@ -67,8 +74,7 @@ namespace vpbr {
         // Descriptors
         VkDescriptorPool descriptorPool = VK_NULL_HANDLE;
         std::vector<VkDescriptorSet> globalDescriptorSets;
-        VkDescriptorSet shadowSamplerDescriptorSet = VK_NULL_HANDLE;
-        VkDescriptorSet shadowPassDescriptorSet = VK_NULL_HANDLE;
+        VkDescriptorSet lightingDescriptorSet = VK_NULL_HANDLE;
 
         // Framebuffers
         std::vector<VkFramebuffer> framebuffers;
@@ -81,12 +87,13 @@ namespace vpbr {
         // Uniform buffers
         std::vector<Buffer> cameraUBOs;
         std::vector<Buffer> lightsUBOs;
-        Buffer shadowLightSpaceUBO;
 
         // Default textures
+        GpuTimer gpuTimer;
+        uint32_t shadowSize = 2048;
+        Environment environment;
         Image defaultWhiteTex;
         Image defaultNormalTex;
-        Image defaultBlackTex;
 
         // Sync
         std::vector<VkSemaphore> imageAvailableSemaphores;
@@ -105,7 +112,12 @@ namespace vpbr {
         uint32_t currentFrame = 0;
         bool framebufferResized = false;
 
-        glm::mat4 lightSpaceMatrix = glm::mat4(1.0f);
+        unsigned visibleCount = 0;
+        int debugView = 0;
+        float exposureStops = 0.0f;
+        bool shadowsEnabled = true;
+        bool encodeSrgb = false;
+        void createPresentSemaphores(VulkanContext& ctx, size_t count);
     };
 
 } // namespace vpbr

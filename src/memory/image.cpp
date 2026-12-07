@@ -1,8 +1,31 @@
 #include "memory/image.h"
 #include "utils/vulkanutils.h"
-namespace vpbr{
+#include <utility>
+
+namespace vpbr {
+    Image::Image(Image&& other) noexcept { *this = std::move(other); }
+
+    Image& Image::operator=(Image&& other) noexcept {
+        if(this != &other) {
+            destroy(owner, deviceOwner);
+            image = std::exchange(other.image, {});
+            allocation = std::exchange(other.allocation, {});
+            view = std::exchange(other.view, {});
+            sampler = std::exchange(other.sampler, {});
+            width = std::exchange(other.width, 0);
+            height = std::exchange(other.height, 0);
+            mipLevels = std::exchange(other.mipLevels, 1);
+            format = other.format;
+            owner = std::exchange(other.owner, {});
+            deviceOwner = std::exchange(other.deviceOwner, {});
+        }
+        return *this;
+    }
+
     void Image::create(VmaAllocator allocator, uint32_t w, uint32_t h,
                        VkFormat fmt, VkImageUsageFlags usage, uint32_t mips){
+        if(image || !w || !h || !mips) throw std::logic_error("Invalid image destination or dimensions");
+        owner = allocator;
         width = w;
         height = h;
         format = fmt;
@@ -26,13 +49,15 @@ namespace vpbr{
         VmaAllocationCreateInfo allocInfo{};
         allocInfo.usage = VMA_MEMORY_USAGE_GPU_ONLY;
 
-        VK_CHECK(vmaCreateImage(allocator, &info, &allocInfo,&image, &allocation, nullptr),"Failed to create image");
+        VK_CHECK(vmaCreateImage(allocator, &info, &allocInfo, &image, &allocation, nullptr), "Failed to create image");
     }
 
-    void Image::createView(VkDevice device, VkFormat fmt,VkImageAspectFlags aspect, uint32_t mips){
+    void Image::createView(VkDevice device, VkFormat fmt, VkImageAspectFlags aspect, uint32_t mips){
         format = fmt;
         mipLevels = mips;
 
+        if(!image || view) throw std::logic_error("Invalid image view destination");
+        deviceOwner = device;
         VkImageViewCreateInfo info{};
         info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
         info.image = image;
@@ -48,30 +73,31 @@ namespace vpbr{
                  "Failed to create image view");
     }
 
-    void Image::createSampler(VkDevice device, VkFilter filter, uint32_t mips){
+    void Image::createSampler(VkDevice device, const Sampling& sampling){
+        if(!image || sampler) throw std::logic_error("Invalid sampler destination");
+        deviceOwner = device;
         VkSamplerCreateInfo info{};
         info.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
-        info.magFilter = filter;
-        info.minFilter = filter;
-        info.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
-        info.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+        info.magFilter = sampling.mag;
+        info.minFilter = sampling.min;
+        info.addressModeU = sampling.u;
+        info.addressModeV = sampling.v;
         info.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
-        info.anisotropyEnable = VK_TRUE;
-        info.maxAnisotropy = 16.0f;
+        info.anisotropyEnable = VK_FALSE;
         info.borderColor = VK_BORDER_COLOR_INT_OPAQUE_BLACK;
         info.unnormalizedCoordinates = VK_FALSE;
         info.compareEnable = VK_FALSE;
         info.compareOp = VK_COMPARE_OP_ALWAYS;
-        info.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+        info.mipmapMode = sampling.mip;
         info.mipLodBias = 0.0f;
         info.minLod = 0.0f;
-        info.maxLod = static_cast<float>(mips);
+        info.maxLod = static_cast<float>(mipLevels - 1);
 
         VK_CHECK(vkCreateSampler(device, &info, nullptr, &sampler),
                  "Failed to create sampler");
     }
 
-    void Image::destroy(VmaAllocator allocator, VkDevice device){
+    void Image::destroy(VmaAllocator allocator, VkDevice device) noexcept {
         if(sampler != VK_NULL_HANDLE){
             vkDestroySampler(device, sampler, nullptr);
             sampler = VK_NULL_HANDLE;
@@ -85,6 +111,8 @@ namespace vpbr{
             image = VK_NULL_HANDLE;
             allocation = VK_NULL_HANDLE;
         }
+        owner = VK_NULL_HANDLE;
+        deviceOwner = VK_NULL_HANDLE;
         width = 0;
         height = 0;
         mipLevels = 1;

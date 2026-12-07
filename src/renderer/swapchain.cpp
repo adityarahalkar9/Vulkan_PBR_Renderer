@@ -21,7 +21,6 @@ namespace vpbr {
 
     void Swapchain::recreate(VulkanContext& ctx, uint32_t width, uint32_t height) {
         LOG_INFO("Recreating swapchain %ux%u...", width, height);
-        ctx.waitIdle();
         cleanupSwapchain(ctx);
         create(ctx, width, height);
     }
@@ -72,6 +71,8 @@ namespace vpbr {
         VkPresentModeKHR mode = chooseMode(modes);
         extent = chooseExtent(caps, width, height);
         imageFormat = format.format;
+        LOG_INFO("Presentation mode: %s", mode == VK_PRESENT_MODE_FIFO_KHR ? "fifo" :
+                 mode == VK_PRESENT_MODE_MAILBOX_KHR ? "mailbox" : "immediate");
 
         uint32_t imageCount = caps.minImageCount + 1;
         if(caps.maxImageCount > 0 && imageCount > caps.maxImageCount) {
@@ -87,6 +88,8 @@ namespace vpbr {
         ci.imageExtent = extent;
         ci.imageArrayLayers = 1;
         ci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        canCapture = (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0;
+        if(canCapture) ci.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
 
         uint32_t families[] = {ctx.graphicsQueueFamily, ctx.presentQueueFamily};
         if(ctx.graphicsQueueFamily != ctx.presentQueueFamily) {
@@ -99,7 +102,10 @@ namespace vpbr {
         }
 
         ci.preTransform = caps.currentTransform;
-        ci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+        for(auto alpha : {VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR,
+                           VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR, VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR}) {
+            if(caps.supportedCompositeAlpha & alpha) { ci.compositeAlpha = alpha; break; }
+        }
         ci.presentMode = mode;
         ci.clipped = VK_TRUE;
         ci.oldSwapchain = VK_NULL_HANDLE;
@@ -168,20 +174,30 @@ namespace vpbr {
         VK_CHECK(vkCreateImageView(ctx.device, &viewInfo, nullptr, &depthImageView), "");
     }
 
+    bool Swapchain::supportsColorFormat(const VkSurfaceFormatKHR& f) {
+        return f.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR &&
+            (f.format == VK_FORMAT_UNDEFINED || f.format == VK_FORMAT_B8G8R8A8_SRGB ||
+             f.format == VK_FORMAT_R8G8B8A8_SRGB || f.format == VK_FORMAT_B8G8R8A8_UNORM ||
+             f.format == VK_FORMAT_R8G8B8A8_UNORM);
+    }
+
     VkSurfaceFormatKHR Swapchain::chooseFormat(const std::vector<VkSurfaceFormatKHR>& formats) {
-        for(const auto& f : formats) {
-            if(f.format == VK_FORMAT_B8G8R8A8_SRGB &&
-               f.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
-                return f;
+        for(auto preferred : {VK_FORMAT_B8G8R8A8_SRGB, VK_FORMAT_R8G8B8A8_SRGB,
+                               VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM}) {
+            for(const auto& f : formats) {
+                if(supportsColorFormat(f) &&
+                   (f.format == preferred || f.format == VK_FORMAT_UNDEFINED))
+                    return {preferred, f.colorSpace};
             }
         }
-        return formats[0];
+        throw std::runtime_error("Surface lacks a supported SDR color format");
     }
 
     VkPresentModeKHR Swapchain::chooseMode(const std::vector<VkPresentModeKHR>& modes) {
-        for(const auto& m : modes) {
-            if(m == VK_PRESENT_MODE_MAILBOX_KHR) return m;
-        }
+        auto preferred = VK_PRESENT_MODE_FIFO_KHR;
+        if(preferredMode == Presentation::Mailbox) preferred = VK_PRESENT_MODE_MAILBOX_KHR;
+        if(preferredMode == Presentation::Immediate) preferred = VK_PRESENT_MODE_IMMEDIATE_KHR;
+        if(std::find(modes.begin(), modes.end(), preferred) != modes.end()) return preferred;
         return VK_PRESENT_MODE_FIFO_KHR;
     }
 
