@@ -9,6 +9,10 @@ namespace vpbr {
     void Scene::loadDefaultScene(VulkanContext& ctx) {
         LOG_INFO("Loading default scene...");
 
+        camera.position = glm::vec3(0, 2.8f, 6.8f);
+        camera.pitch = -16.0f;
+        camera.updateCameraVectors();
+
         // Material 0: grey floor
         {
             Material m;
@@ -42,49 +46,53 @@ namespace vpbr {
         // Ground plane
         {
             auto [verts, indices] = MeshLoader::createPlane(30.0f);
-            Mesh mesh;
+            auto& mesh = meshes.emplace_back();
             MeshLoader::uploadMesh(ctx, mesh, verts, indices);
             mesh.name = "ground";
             mesh.materialIndex = 0;
             mesh.transform.position = glm::vec3(0.0f);
-            meshes.push_back(std::move(mesh));
+
         }
 
         // Cube (red)
         {
             auto [verts, indices] = MeshLoader::createCube(1.0f);
-            Mesh mesh;
+            auto& mesh = meshes.emplace_back();
             MeshLoader::uploadMesh(ctx, mesh, verts, indices);
             mesh.name = "cube";
             mesh.materialIndex = 1;
             mesh.transform.position = glm::vec3(0.0f, 0.5f, 0.0f);
-            meshes.push_back(std::move(mesh));
+
         }
 
         // Sphere (gold)
         {
             auto [verts, indices] = MeshLoader::createSphere(0.6f, 32);
-            Mesh mesh;
+            auto& mesh = meshes.emplace_back();
             MeshLoader::uploadMesh(ctx, mesh, verts, indices);
             mesh.name = "sphere";
             mesh.materialIndex = 2;
             mesh.transform.position = glm::vec3(2.5f, 0.6f, 0.0f);
-            meshes.push_back(std::move(mesh));
+
         }
 
         // Rotated cube
         {
             auto [verts, indices] = MeshLoader::createCube(0.8f);
-            Mesh mesh;
+            auto& mesh = meshes.emplace_back();
             MeshLoader::uploadMesh(ctx, mesh, verts, indices);
             mesh.name = "cube2";
             mesh.materialIndex = 0;
             mesh.transform.position = glm::vec3(-2.5f, 0.4f, 1.0f);
             mesh.transform.rotation = glm::angleAxis(
                 glm::radians(45.0f), glm::vec3(0.0f, 1.0f, 0.0f));
-            meshes.push_back(std::move(mesh));
+
         }
 
+        addStudioLights();
+    }
+
+    void Scene::addStudioLights() {
         // Directional light (sun)
         {
             Light sun;
@@ -92,7 +100,7 @@ namespace vpbr {
             sun.direction = glm::vec4(
                 glm::normalize(glm::vec3(-0.4f, -1.0f, -0.3f)), 0.0f);
             sun.color = glm::vec4(1.0f, 0.98f, 0.95f, 2.5f);
-            sun.lightSpaceMatrix = computeLightSpaceMatrix(0);
+
             lights.push_back(sun);
         }
 
@@ -128,12 +136,9 @@ namespace vpbr {
             if(mat.paramsUBO.buffer != VK_NULL_HANDLE) {
                 mat.paramsUBO.destroy(ctx.allocator);
             }
-            if(mat.hasBaseColor) mat.baseColorMap.destroy(ctx.allocator, ctx.device);
-            if(mat.hasMetallicRoughness) mat.metallicRoughnessMap.destroy(ctx.allocator, ctx.device);
-            if(mat.hasNormal) mat.normalMap.destroy(ctx.allocator, ctx.device);
-            if(mat.hasOcclusion) mat.occlusionMap.destroy(ctx.allocator, ctx.device);
-            if(mat.hasEmissive) mat.emissiveMap.destroy(ctx.allocator, ctx.device);
         }
+        for(auto& image : textures) image.destroy(ctx.allocator, ctx.device);
+        textures.clear();
         materials.clear();
         lights.clear();
         LOG_INFO("Scene cleaned up.");
@@ -161,4 +166,4 @@ namespace vpbr {
         }
     }
 
-} // namespace vpbr
+}

@@ -1,102 +1,124 @@
 #include <SDL3/SDL.h>
-#include <SDL3/SDL_vulkan.h>
+#include <SDL3/SDL_main.h>
+
+#include "core/options.h"
+#include "core/timer.h"
+#include "renderer/renderer.h"
+#include "scene/gltf_scene.h"
+#include "utils/logger.h"
+#include "utils/scope_exit.h"
 
 #include <cstdio>
 #include <cstdlib>
-#include <exception>
+#include <stdexcept>
 
-#include "renderer/vulkancontext.h"
-#include "renderer/swapchain.h"
-#include "renderer/renderer.h"
-#include "scene/scene.h"
-#include "core/timer.h"
-#include "utils/logger.h"
+namespace {
+    using namespace vpbr;
 
-int main(int argc, char* argv[]) {
-    (void)argc; (void)argv;
+    int run(const Options& options) {
+        if(!SDL_Init(SDL_INIT_VIDEO)) throw std::runtime_error(SDL_GetError());
+        ScopeExit quit([] { SDL_Quit(); });
+        SDL_Window* window = SDL_CreateWindow("Vulkan PBR Renderer", options.width, options.height,
+                                              SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+        if(!window) throw std::runtime_error(SDL_GetError());
+        ScopeExit close([&] { SDL_DestroyWindow(window); });
 
-    if(!SDL_Init(SDL_INIT_VIDEO)) {
-        LOG_ERROR("SDL_Init failed: %s", SDL_GetError());
-        return EXIT_FAILURE;
-    }
+        VulkanContext ctx;
+        {
+            ScopeExit releaseContext([&] { ctx.cleanup(); });
+            ctx.init(window, options.validation);
+            int width{}, height{};
+            if(!SDL_GetWindowSizeInPixels(window, &width, &height) || width <= 0 || height <= 0)
+                throw std::runtime_error("Window has no drawable extent");
+            Swapchain swapchain;
+            swapchain.preferredMode = options.present;
+            ScopeExit releaseSwapchain([&] { swapchain.cleanup(ctx); });
+            swapchain.create(ctx, width, height);
+            Scene scene;
+            ScopeExit releaseScene([&] { scene.cleanup(ctx); });
+            if(options.model.empty()) scene.loadDefaultScene(ctx);
+            else loadGltf(scene, ctx, options.model);
+            Renderer renderer;
+            ScopeExit releaseRenderer([&] { renderer.cleanup(ctx); });
+            renderer.init(ctx, swapchain, scene, options);
 
-    SDL_Window* window = SDL_CreateWindow(
-        "Vulkan PBR Renderer",
-        1600, 900,
-        SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE);
-
-    if(!window) {
-        LOG_ERROR("SDL_CreateWindow failed: %s", SDL_GetError());
-        SDL_Quit();
-        return EXIT_FAILURE;
-    }
-
-    try {
-        vpbr::VulkanContext ctx;
-        ctx.init(window);
-
-        int w = 1600, h = 900;
-        SDL_GetWindowSizeInPixels(window, &w, &h);
-
-        vpbr::Swapchain swapchain;
-        swapchain.create(ctx, static_cast<uint32_t>(w), static_cast<uint32_t>(h));
-
-        vpbr::Scene scene;
-        scene.loadDefaultScene(ctx);
-
-        vpbr::Renderer renderer;
-        renderer.init(ctx, swapchain, scene);
-
-        vpbr::Timer timer;
-        timer.start();
-
-        bool running = true;
-        bool minimized = false;
-
-        while(running) {
-            SDL_Event event;
-            while(SDL_PollEvent(&event)) {
-                if(event.type == SDL_EVENT_QUIT) {
-                    running = false;
+            Timer timer;
+            timer.start();
+            uint64_t frames = 0;
+            unsigned intervalFrames = 0;
+            float interval = 0;
+            bool resized = false;
+            int drawableWidth = width, drawableHeight = height;
+            while(true) {
+                bool closeRequested = false;
+                SDL_Event event;
+                while(SDL_PollEvent(&event)) {
+                    if(event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED)
+                        closeRequested = true;
+                    renderer.handleInput(event, scene.camera);
                 }
-                if(event.type == SDL_EVENT_WINDOW_MINIMIZED) {
-                    minimized = true;
+                if(closeRequested) {
+                    if(options.frames && frames < options.frames)
+                        throw std::runtime_error("Window closed before requested frame count");
+                    break;
                 }
-                if(event.type == SDL_EVENT_WINDOW_RESTORED) {
-                    minimized = false;
+                if(!SDL_GetWindowSizeInPixels(window, &width, &height))
+                    throw std::runtime_error(SDL_GetError());
+                if((SDL_GetWindowFlags(window) & SDL_WINDOW_MINIMIZED) || width <= 0 || height <= 0) {
+                    SDL_Delay(50);
+                    timer.start();
+                    continue;
                 }
-                if(event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
-                    running = false;
+                if(renderer.needsResize() || width != drawableWidth || height != drawableHeight) {
+                    renderer.recreateSwapchain(ctx, swapchain, width, height);
+                    drawableWidth = width;
+                    drawableHeight = height;
                 }
-
-                renderer.handleInput(event, scene.camera);
-            }
-
-            if(!minimized) {
                 timer.tick();
                 renderer.update(scene, timer.getDeltaTime());
-                renderer.drawFrame(ctx, swapchain, scene);
+                bool last = options.frames && frames + 1 == options.frames;
+                if(!renderer.drawFrame(ctx, swapchain, scene,
+                                       last && !options.capture.empty() ? &options.capture : nullptr)) continue;
+                ++frames;
+                ++intervalFrames;
+                interval += timer.getDeltaTime();
+                if(interval >= 0.5f) {
+                    char title[192];
+                    std::snprintf(title, sizeof(title), "Vulkan PBR | %s | EV %+.1f | %.1f fps | %u/%zu meshes",
+                                  renderer.viewName(), renderer.exposureEV(), intervalFrames / interval,
+                                  renderer.visibleMeshes(), scene.meshes.size());
+                    const auto& gpu = renderer.gpuTiming();
+                    if(gpu.hasResult) {
+                        const auto used = std::char_traits<char>::length(title);
+                        std::snprintf(title + used, sizeof(title) - used, " | GPU %.2f ms", gpu.shadowMs + gpu.mainMs);
+                    }
+                    SDL_SetWindowTitle(window, title);
+                    intervalFrames = 0;
+                    interval = 0;
+                }
+                if(last) break;
+                if(options.resize && !resized && frames == options.resize->frame) {
+                    if(!SDL_SetWindowSize(window, options.resize->width, options.resize->height) ||
+                       !SDL_SyncWindow(window)) throw std::runtime_error(SDL_GetError());
+                    resized = true;
+                }
             }
+            const auto& gpu = renderer.gpuTiming();
+            if(gpu.hasResult) LOG_INFO("Last completed GPU timings: shadow %.3f ms, main %.3f ms.", gpu.shadowMs, gpu.mainMs);
+            LOG_INFO("Rendered %llu frames.", static_cast<unsigned long long>(frames));
         }
+        return options.validation && ctx.validationErrors.load() ? EXIT_FAILURE : EXIT_SUCCESS;
+    }
+}
 
-        ctx.waitIdle();
-
-        renderer.cleanup(ctx);
-        scene.cleanup(ctx);
-        swapchain.cleanup(ctx);
-        ctx.cleanup();
-
-        LOG_INFO("Clean exit.");
-
+int main(int argc, char* argv[]) {
+    try {
+        auto options = vpbr::parseOptions(argc, argv);
+        if(options.help) { std::fputs(vpbr::usage, stdout); return EXIT_SUCCESS; }
+        return run(options);
     }
     catch(const std::exception& e) {
-        LOG_ERROR("Fatal: %s", e.what());
-        SDL_DestroyWindow(window);
-        SDL_Quit();
+        LOG_ERROR("%s", e.what());
         return EXIT_FAILURE;
     }
-
-    SDL_DestroyWindow(window);
-    SDL_Quit();
-    return EXIT_SUCCESS;
 }

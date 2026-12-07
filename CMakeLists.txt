@@ -1,97 +1,68 @@
 ﻿cmake_minimum_required(VERSION 3.25)
-project(VulkanPBR LANGUAGES C CXX)
+project(VulkanPBR VERSION 1.1.0 LANGUAGES CXX)
 
-set(CMAKE_CXX_STANDARD 20)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_CXX_EXTENSIONS OFF)
-set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
-
-# Put the exe at build/bin/VulkanPBR.exe (predictable path)
-set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
-set(CMAKE_RUNTIME_OUTPUT_DIRECTORY_DEBUG ${CMAKE_BINARY_DIR}/bin)
-set(CMAKE_RUNTIME_OUTPUT_DIRECTORY_RELEASE ${CMAKE_BINARY_DIR}/bin)
-
-# ── Dependencies ──
-find_package(Vulkan REQUIRED)
+find_package(Vulkan 1.3 REQUIRED)
 find_package(SDL3 CONFIG REQUIRED)
 find_package(glm CONFIG REQUIRED)
-find_package(imgui CONFIG REQUIRED)
-find_package(VulkanMemoryAllocator CONFIG REQUIRED)
+find_package(VulkanMemoryAllocator 3.2 CONFIG REQUIRED)
+find_path(STB_INCLUDE_DIR stb_image.h PATH_SUFFIXES stb REQUIRED)
+find_path(CGLTF_INCLUDE_DIR cgltf.h PATH_SUFFIXES cgltf REQUIRED)
+find_program(GLSLANG_VALIDATOR NAMES glslangValidator glslang
+    HINTS "$ENV{VULKAN_SDK}/Bin" "$ENV{VULKAN_SDK}/bin"
+          "${VCPKG_INSTALLED_DIR}/${VCPKG_HOST_TRIPLET}/tools/glslang" REQUIRED)
 
-find_path(STB_INCLUDE_DIR NAMES stb_image.h)
-if(NOT STB_INCLUDE_DIR)
-    message(FATAL_ERROR "stb_image.h not found!")
-endif()
+add_executable(VulkanPBR
+    src/main.cpp
+    src/core/timer.cpp
+    src/core/options.cpp
+    src/memory/buffer.cpp
+    src/memory/image.cpp
+    src/renderer/capture.cpp
+    src/renderer/environment.cpp
+    src/renderer/gpu_timer.cpp
+    src/renderer/mesh_loader.cpp
+    src/renderer/renderer.cpp
+    src/renderer/swapchain.cpp
+    src/renderer/texture_loader.cpp
+    src/renderer/vulkancontext.cpp
+    src/scene/gltf_scene.cpp
+    src/scene/scene.cpp)
+target_compile_features(VulkanPBR PRIVATE cxx_std_20)
+set_target_properties(VulkanPBR PROPERTIES CXX_EXTENSIONS OFF)
+target_compile_definitions(VulkanPBR PRIVATE GLM_FORCE_DEPTH_ZERO_TO_ONE NOMINMAX)
+target_include_directories(VulkanPBR PRIVATE src)
+target_include_directories(VulkanPBR SYSTEM PRIVATE "${STB_INCLUDE_DIR}" "${CGLTF_INCLUDE_DIR}")
+target_link_libraries(VulkanPBR PRIVATE Vulkan::Vulkan SDL3::SDL3 glm::glm GPUOpen::VulkanMemoryAllocator)
 
-find_path(TINYGLTF_INCLUDE_DIR NAMES tiny_gltf.h)
-if(NOT TINYGLTF_INCLUDE_DIR)
-    message(STATUS "tinygltf not found - OK")
-    set(TINYGLTF_INCLUDE_DIR "")
-endif()
-
-# ── Sources ──
-file(GLOB_RECURSE SOURCES CONFIGURE_DEPENDS
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/*.h"
-)
-
-add_executable(VulkanPBR ${SOURCES})
-
-target_include_directories(VulkanPBR PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}/src"
-    "${STB_INCLUDE_DIR}"
-    "${TINYGLTF_INCLUDE_DIR}"
-    ${Vulkan_INCLUDE_DIRS}
-)
-
-target_link_libraries(VulkanPBR PRIVATE
-    Vulkan::Vulkan
-    SDL3::SDL3
-    glm::glm
-    imgui::imgui
-    GPUOpen::VulkanMemoryAllocator
-)
-
-# ── Shader Compilation ──
-find_program(GLSLANG_VALIDATOR glslangValidator HINTS $ENV{VULKAN_SDK}/Bin)
-
-set(SHADER_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/shaders")
-set(SHADER_SOURCES
-    "${SHADER_SOURCE_DIR}/pbr.vert"
-    "${SHADER_SOURCE_DIR}/pbr.frag"
-    "${SHADER_SOURCE_DIR}/shadow.vert"
-    "${SHADER_SOURCE_DIR}/shadow.frag"
-)
-
-set(SPIRV_OUTPUTS "")
-foreach(SHADER ${SHADER_SOURCES})
-    get_filename_component(FILE_NAME ${SHADER} NAME)
-    set(SPIRV_OUT "${CMAKE_BINARY_DIR}/shaders/${FILE_NAME}.spv")
-    list(APPEND SPIRV_OUTPUTS ${SPIRV_OUT})
-    if(GLSLANG_VALIDATOR)
-        add_custom_command(
-            OUTPUT ${SPIRV_OUT}
-            COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/shaders"
-            COMMAND ${GLSLANG_VALIDATOR} -V ${SHADER} -o ${SPIRV_OUT}
-            DEPENDS ${SHADER}
-            COMMENT "Compiling ${FILE_NAME}"
-            VERBATIM
-        )
-    endif()
+# Keep each configuration self-contained and make shader-only edits rebuild the runtime files.
+set(runtime_dir "${CMAKE_BINARY_DIR}/bin/$<CONFIG>")
+set_target_properties(VulkanPBR PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${runtime_dir}")
+foreach(shader IN ITEMS pbr.vert pbr.frag shadow.vert shadow.frag)
+    set(source "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${shader}")
+    set(output "${runtime_dir}/shaders/${shader}.spv")
+    add_custom_command(OUTPUT "${output}"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${runtime_dir}/shaders"
+        COMMAND "${GLSLANG_VALIDATOR}" --target-env vulkan1.3 -V "${source}" -o "${output}"
+        DEPENDS "${source}" VERBATIM)
+    list(APPEND shaders "${output}")
 endforeach()
+add_custom_target(compile_shaders DEPENDS ${shaders})
+add_dependencies(VulkanPBR compile_shaders)
 
-if(GLSLANG_VALIDATOR)
-    add_custom_target(compile_shaders ALL DEPENDS ${SPIRV_OUTPUTS})
-    add_dependencies(VulkanPBR compile_shaders)
-else()
-    message(WARNING "glslangValidator not found - shaders will NOT compile!")
+include(CTest)
+if(BUILD_TESTING)
+    add_executable(renderer_tests tests/renderer_tests.cpp src/core/options.cpp)
+    target_compile_features(renderer_tests PRIVATE cxx_std_20)
+    target_compile_definitions(renderer_tests PRIVATE GLM_FORCE_DEPTH_ZERO_TO_ONE)
+    target_include_directories(renderer_tests PRIVATE src)
+    target_link_libraries(renderer_tests PRIVATE glm::glm)
+    add_test(NAME renderer_core COMMAND renderer_tests)
+    add_test(NAME renderer_help COMMAND VulkanPBR --help)
+    option(VPBR_RENDER_TESTS "Run Vulkan rendering tests (display or SDL offscreen driver required)" OFF)
+    if(VPBR_RENDER_TESTS)
+        find_package(Python3 REQUIRED COMPONENTS Interpreter)
+        add_test(NAME renderer_integration COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/render_scenes.py" "$<TARGET_FILE:VulkanPBR>")
+        set_tests_properties(renderer_integration PROPERTIES TIMEOUT 180)
+    endif()
 endif()
-
-# Copy shaders next to exe
-add_custom_command(TARGET VulkanPBR POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:VulkanPBR>/shaders"
-    COMMAND ${CMAKE_COMMAND} -E copy_directory
-        "${CMAKE_BINARY_DIR}/shaders"
-        "$<TARGET_FILE_DIR:VulkanPBR>/shaders"
-    COMMENT "Copying shaders to exe directory"
-)

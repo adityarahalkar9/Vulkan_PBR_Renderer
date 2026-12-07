@@ -31,7 +31,7 @@ namespace vpbr {
 
 } // namespace vpbr
 
-#define LOG_INFO(fmt, ...)  vpbr::logMessage(vpbr::LogLevel::Info,  fmt, ##__VA_ARGS__)
-#define LOG_WARN(fmt, ...)  vpbr::logMessage(vpbr::LogLevel::Warn,  fmt, ##__VA_ARGS__)
-#define LOG_ERROR(fmt, ...) vpbr::logMessage(vpbr::LogLevel::Error, fmt, ##__VA_ARGS__)
-#define LOG_DEBUG(fmt, ...) vpbr::logMessage(vpbr::LogLevel::Debug, fmt, ##__VA_ARGS__)
+#define LOG_INFO(fmt, ...)  vpbr::logMessage(vpbr::LogLevel::Info,  fmt __VA_OPT__(,) __VA_ARGS__)
+#define LOG_WARN(fmt, ...)  vpbr::logMessage(vpbr::LogLevel::Warn,  fmt __VA_OPT__(,) __VA_ARGS__)
+#define LOG_ERROR(fmt, ...) vpbr::logMessage(vpbr::LogLevel::Error, fmt __VA_OPT__(,) __VA_ARGS__)
+#define LOG_DEBUG(fmt, ...) vpbr::logMessage(vpbr::LogLevel::Debug, fmt __VA_OPT__(,) __VA_ARGS__)

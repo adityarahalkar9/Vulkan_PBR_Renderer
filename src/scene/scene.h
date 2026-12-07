@@ -11,22 +11,13 @@
 #include "memory/buffer.h"
 #include "memory/image.h"
 #include "scene/transform.h"
+#include "scene/visibility.h"
 #include "renderer/vulkancontext.h"
 
 namespace vpbr {
 
     struct Material {
-        Image baseColorMap;
-        Image metallicRoughnessMap;
-        Image normalMap;
-        Image occlusionMap;
-        Image emissiveMap;
-
-        bool hasBaseColor = false;
-        bool hasMetallicRoughness = false;
-        bool hasNormal = false;
-        bool hasOcclusion = false;
-        bool hasEmissive = false;
+        std::array<int, 5> textureIds{-1, -1, -1, -1, -1};
 
         PBRMaterialParams params;
         Buffer paramsUBO;
@@ -41,6 +32,7 @@ namespace vpbr {
         uint32_t indexCount = 0;
         uint32_t vertexCount = 0;
         Transform transform;
+        Bounds bounds;
         int materialIndex = -1;
         std::string name;
 
@@ -100,6 +92,8 @@ namespace vpbr {
         void loadDefaultScene(VulkanContext& ctx);
         void cleanup(VulkanContext& ctx);
 
+        void addStudioLights();
+        std::vector<Image> textures;
         std::vector<Mesh> meshes;
         std::vector<Material> materials;
         std::vector<Light> lights;
@@ -108,4 +102,4 @@ namespace vpbr {
         glm::mat4 computeLightSpaceMatrix(uint32_t lightIndex) const;
     };
 
-} // namespace vpbr
+}
