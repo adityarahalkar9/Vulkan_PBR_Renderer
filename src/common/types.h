@@ -5,11 +5,11 @@
 #include <vulkan/vulkan.h>
 #include <array>
 #include <cstdint>
+#include <cstddef>
 
 namespace vpbr {
 
     inline constexpr uint32_t MAX_FRAMES_IN_FLIGHT = 2;
-    inline constexpr uint32_t SHADOW_MAP_SIZE = 2048;
     inline constexpr uint32_t MAX_LIGHTS = 4;
 
     struct Vertex {
@@ -17,6 +17,7 @@ namespace vpbr {
         glm::vec3 normal;
         glm::vec2 texCoord;
         glm::vec4 tangent;
+        glm::vec4 color{1.0f};
 
         static VkVertexInputBindingDescription getBindingDescription() {
             VkVertexInputBindingDescription d{};
@@ -26,12 +27,13 @@ namespace vpbr {
             return d;
         }
 
-        static std::array<VkVertexInputAttributeDescription, 4> getAttributeDescriptions() {
-            std::array<VkVertexInputAttributeDescription, 4> d{};
+        static std::array<VkVertexInputAttributeDescription, 5> getAttributeDescriptions() {
+            std::array<VkVertexInputAttributeDescription, 5> d{};
             d[0] = {0, 0, VK_FORMAT_R32G32B32_SFLOAT,    offsetof(Vertex, position)};
             d[1] = {1, 0, VK_FORMAT_R32G32B32_SFLOAT,    offsetof(Vertex, normal)};
             d[2] = {2, 0, VK_FORMAT_R32G32_SFLOAT,       offsetof(Vertex, texCoord)};
             d[3] = {3, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(Vertex, tangent)};
+            d[4] = {4, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(Vertex, color)};
             return d;
         }
     };
@@ -41,6 +43,10 @@ namespace vpbr {
         alignas(16) glm::mat4 proj;
         alignas(16) glm::mat4 viewProj;
         alignas(16) glm::vec4 cameraPos;
+        alignas(4) float exposure;
+        alignas(4) int debugView;
+        alignas(4) int shadowsEnabled;
+        alignas(4) int encodeSrgb;
     };
 
     struct LightUBOData {
@@ -63,7 +69,13 @@ namespace vpbr {
         alignas(4)  float normalScale = 1.0f;
         alignas(4)  float occlusionStrength = 1.0f;
         alignas(16) glm::vec4 emissiveFactor = glm::vec4(0.0f);
+        float alphaCutoff = -1.0f;
+        int doubleSided = 0;
     };
+
+    static_assert(sizeof(CameraUBO) == 224 && offsetof(CameraUBO, debugView) == 212);
+    static_assert(sizeof(LightUBOData) == 112 && offsetof(LightsUBO, numLights) == 448);
+    static_assert(sizeof(PBRMaterialParams) == 64);
 
     struct ModelPushConstant {
         glm::mat4 model;
