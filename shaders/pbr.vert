@@ -5,11 +5,18 @@ layout(location = 1) in vec3 inNormal;
 layout(location = 2) in vec2 inTexCoord;
 layout(location = 3) in vec4 inTangent;
 
+layout(location = 4) in vec4 inColor;
+layout(location = 5) out vec4 vertexColor;
+
 layout(set = 0, binding = 0) uniform CameraUBO {
     mat4 view;
     mat4 proj;
     mat4 viewProj;
     vec4 cameraPos;
+    float exposure;
+    int debugView;
+    int shadowsEnabled;
+    int encodeSrgb;
 } camera;
 
 struct LightData {
@@ -40,7 +47,8 @@ void main() {
 
     mat3 normalMatrix = transpose(inverse(mat3(push.model)));
     fragNormal = normalize(normalMatrix * inNormal);
-    fragTangent = vec4(normalize(normalMatrix * inTangent.xyz), inTangent.w);
+    fragTangent = vec4(mat3(push.model) * inTangent.xyz, inTangent.w);
+    vertexColor = inColor;
     fragWorldPos = worldPos.xyz;
     fragTexCoord = inTexCoord;
     fragLightSpacePos = lightsUBO.lights[0].lightSpaceMatrix * worldPos;
