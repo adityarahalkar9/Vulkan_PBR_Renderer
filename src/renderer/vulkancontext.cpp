@@ -45,7 +45,7 @@ namespace vpbr {
     } // namespace
 
     void VulkanContext::init(SDL_Window* window, bool requireValidation) {
-        LOG_INFO("Initializing Vulkan...");
+        LOG_INFO("Initializing Vulkan 1.4...");
 #ifdef NDEBUG
         enableValidationLayers = requireValidation;
 #endif
@@ -58,7 +58,7 @@ namespace vpbr {
         createLogicalDevice();
         createAllocator();
         createCommandPools();
-        LOG_INFO("Vulkan initialized.");
+        LOG_INFO("Vulkan 1.4 initialized.");
     }
 
     void VulkanContext::cleanup() {
@@ -112,10 +112,10 @@ namespace vpbr {
         VkApplicationInfo appInfo{};
         appInfo.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
         appInfo.pApplicationName = "VulkanPBR";
-        appInfo.applicationVersion = VK_MAKE_VERSION(1, 2, 0);
+        appInfo.applicationVersion = VK_MAKE_VERSION(1, 4, 0);
         appInfo.pEngineName = "vpbr";
-        appInfo.engineVersion = VK_MAKE_VERSION(1, 2, 0);
-        appInfo.apiVersion = VK_API_VERSION_1_3;
+        appInfo.engineVersion = VK_MAKE_VERSION(1, 4, 0);
+        appInfo.apiVersion = VK_API_VERSION_1_4;
 
         VkInstanceCreateInfo ci{};
         ci.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
@@ -152,8 +152,8 @@ namespace vpbr {
             if(requireValidation) debugCI.pNext = &validation;
         }
 
-        VK_CHECK(vkCreateInstance(&ci, nullptr, &instance), "Failed to create instance");
-        LOG_INFO("Vulkan instance created.");
+        VK_CHECK(vkCreateInstance(&ci, nullptr, &instance), "Failed to create Vulkan 1.4 instance");
+        LOG_INFO("Vulkan 1.4 instance created.");
     }
 
     void VulkanContext::setupDebugMessenger() {
@@ -193,13 +193,17 @@ namespace vpbr {
             VkPhysicalDeviceProperties props;
             vkGetPhysicalDeviceProperties(dev, &props);
 
-            if(props.apiVersion < VK_API_VERSION_1_3) continue;
+            if(props.apiVersion < VK_API_VERSION_1_4) continue;
 
+            VkPhysicalDeviceVulkan14Features feat14{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES};
             VkPhysicalDeviceVulkan13Features feat13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+            feat13.pNext = &feat14;
             VkPhysicalDeviceFeatures2 feat2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
             feat2.pNext = &feat13;
             vkGetPhysicalDeviceFeatures2(dev, &feat2);
-            if(!feat13.dynamicRendering || !feat13.synchronization2) continue;
+
+            if(!feat13.dynamicRendering || !feat13.synchronization2 || !feat13.shaderDemoteToHelperInvocation) continue;
+            if(!feat14.pushDescriptor || !feat14.maintenance5 || !feat14.dynamicRenderingLocalRead) continue;
 
             uint32_t qFamilyCount = 0;
             vkGetPhysicalDeviceQueueFamilyProperties(dev, &qFamilyCount, nullptr);
@@ -230,6 +234,7 @@ namespace vpbr {
                 }
             }
             if(!hasSwapchain) continue;
+
             uint32_t formatCount{}, modeCount{};
             VK_CHECK(vkGetPhysicalDeviceSurfaceFormatsKHR(dev, surface, &formatCount, nullptr), "Surface formats");
             VK_CHECK(vkGetPhysicalDeviceSurfacePresentModesKHR(dev, surface, &modeCount, nullptr), "Present modes");
@@ -258,13 +263,16 @@ namespace vpbr {
         }
 
         if(chosen == VK_NULL_HANDLE) {
-            throw std::runtime_error("No suitable GPU found");
+            throw std::runtime_error("No suitable Vulkan 1.4 GPU found");
         }
 
         physicalDevice = chosen;
         vkGetPhysicalDeviceProperties(physicalDevice, &deviceProperties);
         vkGetPhysicalDeviceMemoryProperties(physicalDevice, &memoryProperties);
-        LOG_INFO("GPU: %s", deviceProperties.deviceName);
+        LOG_INFO("GPU: %s (Vulkan %u.%u.%u)", deviceProperties.deviceName,
+                 VK_API_VERSION_MAJOR(deviceProperties.apiVersion),
+                 VK_API_VERSION_MINOR(deviceProperties.apiVersion),
+                 VK_API_VERSION_PATCH(deviceProperties.apiVersion));
     }
 
     void VulkanContext::createLogicalDevice() {
@@ -313,21 +321,50 @@ namespace vpbr {
             queueInfos.push_back(qi);
         }
 
-        VkPhysicalDeviceFeatures supported{};
-        vkGetPhysicalDeviceFeatures(physicalDevice, &supported);
+        // Query supported 1.0 and 1.4 features
+        VkPhysicalDeviceVulkan14Features supported14{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES};
+        VkPhysicalDeviceFeatures2 supported2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        supported2.pNext = &supported14;
+        vkGetPhysicalDeviceFeatures2(physicalDevice, &supported2);
+
         VkPhysicalDeviceFeatures features{};
-        if(supported.samplerAnisotropy) {
+        if(supported2.features.samplerAnisotropy) {
             features.samplerAnisotropy = VK_TRUE;
             maxAnisotropy = std::min(16.0f, deviceProperties.limits.maxSamplerAnisotropy);
         }
-        if(supported.depthClamp) {
+        if(supported2.features.depthClamp) {
             features.depthClamp = VK_TRUE;
             depthClampEnabled = true;
         }
 
+        // Verify hostImageCopy supports transitioning/copying directly to SHADER_READ_ONLY_OPTIMAL
+        hostImageCopyEnabled = false;
+        if(supported14.hostImageCopy) {
+            VkPhysicalDeviceHostImageCopyProperties hicProps{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_IMAGE_COPY_PROPERTIES};
+            VkPhysicalDeviceProperties2 props2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+            props2.pNext = &hicProps;
+            vkGetPhysicalDeviceProperties2(physicalDevice, &props2);
+
+            if(hicProps.copyDstLayoutCount > 0) {
+                std::vector<VkImageLayout> dstLayouts(hicProps.copyDstLayoutCount);
+                hicProps.pCopyDstLayouts = dstLayouts.data();
+                vkGetPhysicalDeviceProperties2(physicalDevice, &props2);
+                hostImageCopyEnabled = std::find(dstLayouts.begin(), dstLayouts.end(),
+                                                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) != dstLayouts.end();
+            }
+        }
+
+        VkPhysicalDeviceVulkan14Features feat14{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES};
+        feat14.pushDescriptor = VK_TRUE;
+        feat14.maintenance5 = VK_TRUE;
+        feat14.dynamicRenderingLocalRead = VK_TRUE;
+        feat14.hostImageCopy = hostImageCopyEnabled ? VK_TRUE : VK_FALSE;
+
         VkPhysicalDeviceVulkan13Features feat13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+        feat13.pNext = &feat14;
         feat13.dynamicRendering = VK_TRUE;
         feat13.synchronization2 = VK_TRUE;
+        feat13.shaderDemoteToHelperInvocation = VK_TRUE;
 
         std::vector<const char*> deviceExtensions = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
 
@@ -349,15 +386,15 @@ namespace vpbr {
         ci.enabledExtensionCount = static_cast<uint32_t>(deviceExtensions.size());
         ci.ppEnabledExtensionNames = deviceExtensions.data();
 
-        VK_CHECK(vkCreateDevice(physicalDevice, &ci, nullptr, &device), "Failed to create device");
+        VK_CHECK(vkCreateDevice(physicalDevice, &ci, nullptr, &device), "Failed to create Vulkan 1.4 device");
 
         vkGetDeviceQueue(device, graphicsQueueFamily, 0, &graphicsQueue);
         vkGetDeviceQueue(device, presentQueueFamily, 0, &presentQueue);
         vkGetDeviceQueue(device, transferQueueFamily, 0, &transferQueue);
 
-        LOG_INFO("Device created (GQ:%u PQ:%u TQ:%u, aniso:%.0fx, depthClamp:%s, dynamicRendering:on, sync2:on)",
+        LOG_INFO("Vulkan 1.4 device created (GQ:%u PQ:%u TQ:%u, aniso:%.0fx, pushDesc:on, maint5:on, localRead:on, hostImgCopy:%s)",
                  graphicsQueueFamily, presentQueueFamily, transferQueueFamily,
-                 maxAnisotropy, depthClampEnabled ? "on" : "off");
+                 maxAnisotropy, hostImageCopyEnabled ? "on" : "off");
     }
 
     void VulkanContext::createCommandPools() {
@@ -379,7 +416,7 @@ namespace vpbr {
 
     void VulkanContext::createAllocator() {
         VmaAllocatorCreateInfo info{};
-        info.vulkanApiVersion = VK_API_VERSION_1_3;
+        info.vulkanApiVersion = VK_API_VERSION_1_4;
         info.physicalDevice = physicalDevice;
         info.device = device;
         info.instance = instance;

@@ -5,6 +5,7 @@
 #include "memory/buffer.h"
 #include "utils/logger.h"
 #include "utils/scope_exit.h"
+#include "utils/vulkanutils.h"
 
 #include <algorithm>
 #include <bit>
@@ -73,6 +74,15 @@ namespace vpbr {
             return (properties.optimalTilingFeatures & blit) == blit
                 ? std::bit_width(std::max(width, height)) : 1;
         }
+
+        bool supportsHostImageCopy(VulkanContext& ctx, VkFormat format) {
+            if(!ctx.hostImageCopyEnabled) return false;
+            VkFormatProperties3 fp3{VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3};
+            VkFormatProperties2 fp2{VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2};
+            fp2.pNext = &fp3;
+            vkGetPhysicalDeviceFormatProperties2(ctx.physicalDevice, format, &fp2);
+            return (fp3.optimalTilingFeatures & VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT) != 0;
+        }
     }
 
     DecodedTexture TextureLoader::decodeEncoded(std::span<const unsigned char> bytes,
@@ -105,31 +115,48 @@ namespace vpbr {
                                     std::vector<Image>& outImages) {
         if(decoded.empty()) return;
 
-        VkDeviceSize totalBytes = 0;
-        std::vector<VkDeviceSize> offsets;
-        offsets.reserve(decoded.size());
-        for(const auto& tex : decoded) {
-            totalBytes = (totalBytes + 3) & ~VkDeviceSize(3);
-            offsets.push_back(totalBytes);
-            totalBytes += VkDeviceSize(tex.width) * tex.height * 4;
-        }
-
-        Buffer staging;
-        staging.createHostVisible(ctx.allocator, totalBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
-        auto* dst = static_cast<unsigned char*>(staging.mappedData);
-        for(size_t i = 0; i < decoded.size(); ++i) {
-            std::memcpy(dst + offsets[i], decoded[i].pixels.data(), decoded[i].pixels.size());
-        }
-        vmaFlushAllocation(ctx.allocator, staging.allocation, 0, totalBytes);
-
         const size_t baseIndex = outImages.size();
         outImages.resize(baseIndex + decoded.size());
 
         std::vector<uint32_t> mipCounts(decoded.size());
+        std::vector<size_t> gpuIndices;
+        gpuIndices.reserve(decoded.size());
+
         for(size_t i = 0; i < decoded.size(); ++i) {
             const auto& tex = decoded[i];
             auto& image = outImages[baseIndex + i];
             mipCounts[i] = mipLevelsFor(ctx, tex.width, tex.height, tex.format, tex.sampling.mipmaps);
+
+            // Vulkan 1.4 Host Image Copy fast path for single-mip textures (zero staging buffer, zero GPU submit)
+            if(mipCounts[i] == 1 && supportsHostImageCopy(ctx, tex.format)) {
+                image.create(ctx.allocator, tex.width, tex.height, tex.format,
+                             VK_IMAGE_USAGE_HOST_TRANSFER_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, 1);
+                image.createView(ctx.device, tex.format, VK_IMAGE_ASPECT_COLOR_BIT, 1);
+                Sampling configured = tex.sampling;
+                configured.maxAnisotropy = ctx.maxAnisotropy;
+                image.createSampler(ctx.device, configured);
+
+                VkHostImageLayoutTransitionInfo transition{VK_STRUCTURE_TYPE_HOST_IMAGE_LAYOUT_TRANSITION_INFO};
+                transition.image = image.image;
+                transition.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+                transition.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                transition.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                VK_CHECK(vkTransitionImageLayout(ctx.device, 1, &transition), "Host image layout transition");
+
+                VkMemoryToImageCopy region{VK_STRUCTURE_TYPE_MEMORY_TO_IMAGE_COPY};
+                region.pHostPointer = tex.pixels.data();
+                region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                region.imageExtent = {tex.width, tex.height, 1};
+
+                VkCopyMemoryToImageInfo copyInfo{VK_STRUCTURE_TYPE_COPY_MEMORY_TO_IMAGE_INFO};
+                copyInfo.dstImage = image.image;
+                copyInfo.dstImageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                copyInfo.regionCount = 1;
+                copyInfo.pRegions = &region;
+                VK_CHECK(vkCopyMemoryToImage(ctx.device, &copyInfo), "Host memory-to-image copy");
+                continue;
+            }
+
             image.create(ctx.allocator, tex.width, tex.height, tex.format,
                          VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                          VK_IMAGE_USAGE_TRANSFER_DST_BIT |
@@ -138,12 +165,34 @@ namespace vpbr {
             Sampling configured = tex.sampling;
             configured.maxAnisotropy = ctx.maxAnisotropy;
             image.createSampler(ctx.device, configured);
+            gpuIndices.push_back(i);
         }
 
+        if(gpuIndices.empty()) return;
+
+        VkDeviceSize totalBytes = 0;
+        std::vector<VkDeviceSize> offsets;
+        offsets.reserve(gpuIndices.size());
+        for(size_t idx : gpuIndices) {
+            totalBytes = (totalBytes + 3) & ~VkDeviceSize(3);
+            offsets.push_back(totalBytes);
+            totalBytes += VkDeviceSize(decoded[idx].width) * decoded[idx].height * 4;
+        }
+
+        Buffer staging;
+        staging.createHostVisible(ctx.allocator, totalBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+        auto* dst = static_cast<unsigned char*>(staging.mappedData);
+        for(size_t k = 0; k < gpuIndices.size(); ++k) {
+            const auto& tex = decoded[gpuIndices[k]];
+            std::memcpy(dst + offsets[k], tex.pixels.data(), tex.pixels.size());
+        }
+        vmaFlushAllocation(ctx.allocator, staging.allocation, 0, totalBytes);
+
         VkCommandBuffer cmd = ctx.beginSingleTimeCommands();
-        for(size_t i = 0; i < decoded.size(); ++i) {
-            recordTextureUploadAndMips(cmd, staging.buffer, offsets[i], outImages[baseIndex + i],
-                                       decoded[i].width, decoded[i].height, mipCounts[i]);
+        for(size_t k = 0; k < gpuIndices.size(); ++k) {
+            const size_t idx = gpuIndices[k];
+            recordTextureUploadAndMips(cmd, staging.buffer, offsets[k], outImages[baseIndex + idx],
+                                       decoded[idx].width, decoded[idx].height, mipCounts[idx]);
         }
         ctx.endSingleTimeCommands(cmd);
     }

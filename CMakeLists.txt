@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.25)
-project(VulkanPBR VERSION 1.2.0 LANGUAGES CXX)
+project(VulkanPBR VERSION 1.4.0 LANGUAGES CXX)
 
-find_package(Vulkan 1.3 REQUIRED)
+find_package(Vulkan 1.4 REQUIRED)
 find_package(SDL3 CONFIG REQUIRED)
 find_package(glm CONFIG REQUIRED)
 find_package(VulkanMemoryAllocator 3.2 CONFIG REQUIRED)
@@ -30,6 +30,7 @@ add_executable(VulkanPBR
 target_compile_features(VulkanPBR PRIVATE cxx_std_20)
 set_target_properties(VulkanPBR PROPERTIES CXX_EXTENSIONS OFF)
 target_compile_definitions(VulkanPBR PRIVATE GLM_FORCE_DEPTH_ZERO_TO_ONE NOMINMAX)
+target_compile_options(VulkanPBR PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/Zc:preprocessor>)
 target_include_directories(VulkanPBR PRIVATE src)
 target_include_directories(VulkanPBR SYSTEM PRIVATE "${STB_INCLUDE_DIR}" "${CGLTF_INCLUDE_DIR}")
 target_link_libraries(VulkanPBR PRIVATE Vulkan::Vulkan SDL3::SDL3 glm::glm GPUOpen::VulkanMemoryAllocator)
@@ -47,7 +48,7 @@ foreach(shader IN ITEMS
     set(output "${runtime_dir}/shaders/${shader}.spv")
     add_custom_command(OUTPUT "${output}"
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${runtime_dir}/shaders"
-        COMMAND "${GLSLANG_VALIDATOR}" --target-env vulkan1.3 -V "${source}" -o "${output}"
+        COMMAND "${GLSLANG_VALIDATOR}" --target-env vulkan1.4 -V "${source}" -o "${output}"
         DEPENDS "${source}" VERBATIM)
     list(APPEND shaders "${output}")
 endforeach()
@@ -56,7 +57,7 @@ set(pbr_mask_source "${CMAKE_CURRENT_SOURCE_DIR}/shaders/pbr.frag")
 set(pbr_mask_output "${runtime_dir}/shaders/pbr_mask.frag.spv")
 add_custom_command(OUTPUT "${pbr_mask_output}"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${runtime_dir}/shaders"
-    COMMAND "${GLSLANG_VALIDATOR}" --target-env vulkan1.3 -V -DALPHA_MASK "${pbr_mask_source}" -o "${pbr_mask_output}"
+    COMMAND "${GLSLANG_VALIDATOR}" --target-env vulkan1.4 -V -DALPHA_MASK "${pbr_mask_source}" -o "${pbr_mask_output}"
     DEPENDS "${pbr_mask_source}" VERBATIM)
 list(APPEND shaders "${pbr_mask_output}")
 

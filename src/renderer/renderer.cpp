@@ -12,7 +12,6 @@
 #include <array>
 #include <cmath>
 #include "scene/visibility.h"
-#include "utils/scope_exit.h"
 
 namespace vpbr {
 
@@ -38,6 +37,14 @@ namespace vpbr {
             dep.imageMemoryBarrierCount = 1;
             dep.pImageMemoryBarriers = &barrier;
             vkCmdPipelineBarrier2(cmd, &dep);
+        }
+
+        // Vulkan 1.4 maintenance5 inline shader module info (no vkCreateShaderModule needed)
+        VkShaderModuleCreateInfo inlineShaderModule(const std::vector<uint32_t>& code) {
+            VkShaderModuleCreateInfo info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+            info.codeSize = code.size() * sizeof(uint32_t);
+            info.pCode = code.data();
+            return info;
         }
     }
 
@@ -67,7 +74,6 @@ namespace vpbr {
         createDescriptorPool(ctx, MAX_FRAMES_IN_FLIGHT, scene.materials.size());
         createGlobalDescriptorSets(ctx, MAX_FRAMES_IN_FLIGHT);
         createLightingDescriptorSet(ctx);
-        createPostDescriptorSet(ctx);
         createMaterialDescriptorSets(ctx, scene);
         createCommandBuffers(ctx);
         createSyncObjects(ctx);
@@ -166,7 +172,6 @@ namespace vpbr {
 
         hdrImage.destroy(ctx.allocator, ctx.device);
         createHdrResources(ctx, swapchain.extent);
-        updatePostDescriptorSet(ctx);
 
         if(swapchain.depthFormat != oldDepth) {
             vkDestroyPipeline(ctx.device, graphicsPipeline, nullptr);
@@ -423,10 +428,11 @@ namespace vpbr {
             VK_CHECK(vkCreateDescriptorSetLayout(ctx.device, &info, nullptr, &lightingSetLayout), "");
         }
 
-        // Post-process Set 1: HDR color texture
+        // Post-process Set 1: Vulkan 1.4 push descriptor for HDR color texture
         {
             VkDescriptorSetLayoutBinding b{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
             VkDescriptorSetLayoutCreateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+            info.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT;
             info.bindingCount = 1;
             info.pBindings = &b;
             VK_CHECK(vkCreateDescriptorSetLayout(ctx.device, &info, nullptr, &postSetLayout), "");
@@ -455,7 +461,6 @@ namespace vpbr {
         shadowMapImage.createView(ctx.device, shadowFormat,
                                   VK_IMAGE_ASPECT_DEPTH_BIT, 1);
 
-        // Initialize to READ_ONLY so skipping the shadow pass or synchronizing frame 0 is valid.
         {
             VkCommandBuffer cmd = ctx.beginSingleTimeCommands();
             Image::transitionLayout(cmd, shadowMapImage.image,
@@ -501,25 +506,20 @@ namespace vpbr {
         }
     }
 
-    // ═════════════════ PIPELINES ═════════════════
+    // ═════════════════ PIPELINES (Vulkan 1.4 Inline Shader Modules) ═════════════════
 
     void Renderer::createPipelines(VulkanContext& ctx, Swapchain& swapchain) {
-        auto vertCode = readShaderFile("shaders/pbr.vert.spv");
-        auto fragCode = readShaderFile("shaders/pbr.frag.spv");
-        auto maskFragCode = readShaderFile("shaders/pbr_mask.frag.spv");
-        auto skyVertCode = readShaderFile("shaders/skybox.vert.spv");
-        auto skyFragCode = readShaderFile("shaders/skybox.frag.spv");
+        const auto vertCode = readShaderFile("shaders/pbr.vert.spv");
+        const auto fragCode = readShaderFile("shaders/pbr.frag.spv");
+        const auto maskFragCode = readShaderFile("shaders/pbr_mask.frag.spv");
+        const auto skyVertCode = readShaderFile("shaders/skybox.vert.spv");
+        const auto skyFragCode = readShaderFile("shaders/skybox.frag.spv");
 
-        VkShaderModule vertModule = createShaderModule(ctx.device, vertCode);
-        ScopeExit releaseVert([&] { vkDestroyShaderModule(ctx.device, vertModule, nullptr); });
-        VkShaderModule fragModule = createShaderModule(ctx.device, fragCode);
-        ScopeExit releaseFrag([&] { vkDestroyShaderModule(ctx.device, fragModule, nullptr); });
-        VkShaderModule maskFragModule = createShaderModule(ctx.device, maskFragCode);
-        ScopeExit releaseMaskFrag([&] { vkDestroyShaderModule(ctx.device, maskFragModule, nullptr); });
-        VkShaderModule skyVertModule = createShaderModule(ctx.device, skyVertCode);
-        ScopeExit releaseSkyVert([&] { vkDestroyShaderModule(ctx.device, skyVertModule, nullptr); });
-        VkShaderModule skyFragModule = createShaderModule(ctx.device, skyFragCode);
-        ScopeExit releaseSkyFrag([&] { vkDestroyShaderModule(ctx.device, skyFragModule, nullptr); });
+        auto vertMod = inlineShaderModule(vertCode);
+        auto fragMod = inlineShaderModule(fragCode);
+        auto maskFragMod = inlineShaderModule(maskFragCode);
+        auto skyVertMod = inlineShaderModule(skyVertCode);
+        auto skyFragMod = inlineShaderModule(skyFragCode);
 
         VkPushConstantRange pushRange{};
         pushRange.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
@@ -594,12 +594,14 @@ namespace vpbr {
 
         VkPipelineShaderStageCreateInfo stages[2] = {};
         stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stages[0].pNext = &vertMod;
         stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
-        stages[0].module = vertModule;
+        stages[0].module = VK_NULL_HANDLE;
         stages[0].pName = "main";
         stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stages[1].pNext = &fragMod;
         stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-        stages[1].module = fragModule;
+        stages[1].module = VK_NULL_HANDLE;
         stages[1].pName = "main";
 
         VkGraphicsPipelineCreateInfo pi{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
@@ -620,11 +622,11 @@ namespace vpbr {
         VK_CHECK(vkCreateGraphicsPipelines(ctx.device, VK_NULL_HANDLE, 1, &pi, nullptr, &graphicsPipeline), "");
 
         // Alpha-masked PBR pipeline
-        stages[1].module = maskFragModule;
+        stages[1].pNext = &maskFragMod;
         VK_CHECK(vkCreateGraphicsPipelines(ctx.device, VK_NULL_HANDLE, 1, &pi, nullptr, &graphicsMaskPipeline), "");
 
         // Alpha-blended PBR pipeline
-        stages[1].module = fragModule;
+        stages[1].pNext = &fragMod;
         ds.depthWriteEnable = VK_FALSE;
         cba.blendEnable = VK_TRUE;
         cba.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
@@ -637,8 +639,8 @@ namespace vpbr {
 
         // Skybox pipeline (fullscreen triangle at z = 1.0)
         VkPipelineVertexInputStateCreateInfo emptyVertexInput{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
-        stages[0].module = skyVertModule;
-        stages[1].module = skyFragModule;
+        stages[0].pNext = &skyVertMod;
+        stages[1].pNext = &skyFragMod;
         rs.cullMode = VK_CULL_MODE_NONE;
         ds.depthTestEnable = VK_TRUE;
         ds.depthWriteEnable = VK_FALSE;
@@ -652,22 +654,21 @@ namespace vpbr {
     }
 
     void Renderer::createShadowPipelines(VulkanContext& ctx) {
-        auto vertCode = readShaderFile("shaders/shadow.vert.spv");
-        auto fragCode = readShaderFile("shaders/shadow.frag.spv");
-
-        VkShaderModule vertModule = createShaderModule(ctx.device, vertCode);
-        ScopeExit releaseVertex([&] { vkDestroyShaderModule(ctx.device, vertModule, nullptr); });
-        VkShaderModule fragModule = createShaderModule(ctx.device, fragCode);
-        ScopeExit releaseFragment([&] { vkDestroyShaderModule(ctx.device, fragModule, nullptr); });
+        const auto vertCode = readShaderFile("shaders/shadow.vert.spv");
+        const auto fragCode = readShaderFile("shaders/shadow.frag.spv");
+        auto vertMod = inlineShaderModule(vertCode);
+        auto fragMod = inlineShaderModule(fragCode);
 
         VkPipelineShaderStageCreateInfo stages[2] = {};
         stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stages[0].pNext = &vertMod;
         stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
-        stages[0].module = vertModule;
+        stages[0].module = VK_NULL_HANDLE;
         stages[0].pName = "main";
         stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stages[1].pNext = &fragMod;
         stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-        stages[1].module = fragModule;
+        stages[1].module = VK_NULL_HANDLE;
         stages[1].pName = "main";
 
         VkVertexInputBindingDescription binding{0, sizeof(Vertex), VK_VERTEX_INPUT_RATE_VERTEX};
@@ -738,7 +739,7 @@ namespace vpbr {
 
         VkGraphicsPipelineCreateInfo pi{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
         pi.pNext = &renderingInfo;
-        pi.stageCount = 1; // Opaque shadow pass: depth-only without fragment shader
+        pi.stageCount = 1; // Opaque shadow pass: depth-only
         pi.pStages = stages;
         pi.pVertexInputState = &vertexInput;
         pi.pInputAssemblyState = &ia;
@@ -752,19 +753,16 @@ namespace vpbr {
 
         VK_CHECK(vkCreateGraphicsPipelines(ctx.device, VK_NULL_HANDLE, 1, &pi, nullptr, &shadowPipeline), "");
 
-        // Alpha-masked shadow pass (runs shadow.frag for alpha-cutoff discard)
+        // Alpha-masked shadow pass
         pi.stageCount = 2;
         VK_CHECK(vkCreateGraphicsPipelines(ctx.device, VK_NULL_HANDLE, 1, &pi, nullptr, &shadowMaskPipeline), "");
     }
 
     void Renderer::createPostPipeline(VulkanContext& ctx, Swapchain& swapchain) {
-        auto vertCode = readShaderFile("shaders/post.vert.spv");
-        auto fragCode = readShaderFile("shaders/post.frag.spv");
-
-        VkShaderModule vertModule = createShaderModule(ctx.device, vertCode);
-        ScopeExit releaseVert([&] { vkDestroyShaderModule(ctx.device, vertModule, nullptr); });
-        VkShaderModule fragModule = createShaderModule(ctx.device, fragCode);
-        ScopeExit releaseFrag([&] { vkDestroyShaderModule(ctx.device, fragModule, nullptr); });
+        const auto vertCode = readShaderFile("shaders/post.vert.spv");
+        const auto fragCode = readShaderFile("shaders/post.frag.spv");
+        auto vertMod = inlineShaderModule(vertCode);
+        auto fragMod = inlineShaderModule(fragCode);
 
         std::array<VkDescriptorSetLayout, 2> layouts = {globalSetLayout, postSetLayout};
         VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
@@ -778,12 +776,14 @@ namespace vpbr {
 
         VkPipelineShaderStageCreateInfo stages[2] = {};
         stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stages[0].pNext = &vertMod;
         stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
-        stages[0].module = vertModule;
+        stages[0].module = VK_NULL_HANDLE;
         stages[0].pName = "main";
         stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stages[1].pNext = &fragMod;
         stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-        stages[1].module = fragModule;
+        stages[1].module = VK_NULL_HANDLE;
         stages[1].pName = "main";
 
         VkPipelineVertexInputStateCreateInfo vertexInput{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
@@ -909,12 +909,12 @@ namespace vpbr {
         sizes[0].descriptorCount = static_cast<uint32_t>(frameCount * 2 + materials);
 
         sizes[1].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        sizes[1].descriptorCount = static_cast<uint32_t>(5 * materials + 5 + 1);
+        sizes[1].descriptorCount = static_cast<uint32_t>(5 * materials + 5);
 
         VkDescriptorPoolCreateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
         info.poolSizeCount = static_cast<uint32_t>(sizes.size());
         info.pPoolSizes = sizes.data();
-        info.maxSets = static_cast<uint32_t>(frameCount + materials + 2);
+        info.maxSets = static_cast<uint32_t>(frameCount + materials + 1);
 
         VK_CHECK(vkCreateDescriptorPool(ctx.device, &info, nullptr, &descriptorPool), "");
     }
@@ -982,27 +982,6 @@ namespace vpbr {
             w.pImageInfo = &images[i];
         }
         vkUpdateDescriptorSets(ctx.device, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
-    }
-
-    void Renderer::createPostDescriptorSet(VulkanContext& ctx) {
-        VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-        ai.descriptorPool = descriptorPool;
-        ai.descriptorSetCount = 1;
-        ai.pSetLayouts = &postSetLayout;
-
-        VK_CHECK(vkAllocateDescriptorSets(ctx.device, &ai, &postDescriptorSet), "");
-        updatePostDescriptorSet(ctx);
-    }
-
-    void Renderer::updatePostDescriptorSet(VulkanContext& ctx) {
-        VkDescriptorImageInfo info{hdrImage.sampler, hdrImage.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-        VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-        write.dstSet = postDescriptorSet;
-        write.dstBinding = 0;
-        write.descriptorCount = 1;
-        write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        write.pImageInfo = &info;
-        vkUpdateDescriptorSets(ctx.device, 1, &write, 0, nullptr);
     }
 
     void Renderer::createMaterialDescriptorSets(VulkanContext& ctx, Scene& scene) {
@@ -1126,7 +1105,7 @@ namespace vpbr {
                                     shadowPipelineLayout, 0, 1,
                                     &globalDescriptorSets[currentFrame], 0, nullptr);
 
-            // 1. Opaque shadow casters (depth-only pipeline, no fragment shader)
+            // 1. Opaque shadow casters (depth-only pipeline)
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowPipeline);
             for(const auto& mesh : scene.meshes) {
                 const auto& mat = scene.materials.at(mesh.materialIndex);
@@ -1142,7 +1121,7 @@ namespace vpbr {
                 vkCmdDrawIndexed(cmd, asset.indexCount, 1, asset.firstIndex, asset.vertexOffset, 0);
             }
 
-            // 2. Alpha-masked shadow casters (runs alpha-cutoff fragment shader)
+            // 2. Alpha-masked shadow casters
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowMaskPipeline);
             VkDescriptorSet lastMatSet = VK_NULL_HANDLE;
             for(const auto& mesh : scene.meshes) {
@@ -1255,7 +1234,7 @@ namespace vpbr {
             } else if(mode == AlphaMode::Mask) {
                 maskList.push_back(i);
             } else {
-                const glm::vec3 center = (asset.bounds.min + asset.bounds.max) * 0.5f;
+                const glm::vec3 center = (asset.bounds.low + asset.bounds.high) * 0.5f;
                 const glm::vec4 viewPos = cachedView * (mesh.model * glm::vec4(center, 1.0f));
                 blendList.emplace_back(viewPos.z, i);
             }
@@ -1365,9 +1344,16 @@ namespace vpbr {
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                 postPipelineLayout, 0, 1,
                                 &globalDescriptorSets[currentFrame], 0, nullptr);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                                postPipelineLayout, 1, 1,
-                                &postDescriptorSet, 0, nullptr);
+
+        // Vulkan 1.4 core push descriptor for the HDR offscreen image
+        VkDescriptorImageInfo hdrInfo{hdrImage.sampler, hdrImage.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkWriteDescriptorSet pushWrite{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        pushWrite.dstBinding = 0;
+        pushWrite.descriptorCount = 1;
+        pushWrite.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        pushWrite.pImageInfo = &hdrInfo;
+        vkCmdPushDescriptorSet(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, postPipelineLayout, 1, 1, &pushWrite);
+
         vkCmdDraw(cmd, 3, 1, 0, 0);
 
         vkCmdEndRendering(cmd);

@@ -44,8 +44,6 @@ namespace vpbr {
         void createDescriptorPool(VulkanContext& ctx, size_t frameCount, size_t materials);
         void createGlobalDescriptorSets(VulkanContext& ctx, size_t imageCount);
         void createLightingDescriptorSet(VulkanContext& ctx);
-        void createPostDescriptorSet(VulkanContext& ctx);
-        void updatePostDescriptorSet(VulkanContext& ctx);
         void createMaterialDescriptorSets(VulkanContext& ctx, Scene& scene);
         void createCommandBuffers(VulkanContext& ctx);
         void createSyncObjects(VulkanContext& ctx);
@@ -61,7 +59,7 @@ namespace vpbr {
         VkDescriptorSetLayout globalSetLayout = VK_NULL_HANDLE;
         VkDescriptorSetLayout materialSetLayout = VK_NULL_HANDLE;
         VkDescriptorSetLayout lightingSetLayout = VK_NULL_HANDLE;
-        VkDescriptorSetLayout postSetLayout = VK_NULL_HANDLE;
+        VkDescriptorSetLayout postSetLayout = VK_NULL_HANDLE; // Push descriptor layout (Vulkan 1.4)
 
         // Pipelines
         VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
@@ -79,7 +77,6 @@ namespace vpbr {
         VkDescriptorPool descriptorPool = VK_NULL_HANDLE;
         std::vector<VkDescriptorSet> globalDescriptorSets;
         VkDescriptorSet lightingDescriptorSet = VK_NULL_HANDLE;
-        VkDescriptorSet postDescriptorSet = VK_NULL_HANDLE;
 
         // Offscreen HDR color buffer
         Image hdrImage;

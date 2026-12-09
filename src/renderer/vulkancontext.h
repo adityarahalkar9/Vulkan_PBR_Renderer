@@ -38,6 +38,7 @@ namespace vpbr {
         VkPhysicalDeviceProperties       deviceProperties{};
         VkPhysicalDeviceMemoryProperties memoryProperties{};
         bool depthClampEnabled = false;
+        bool hostImageCopyEnabled = false;
         float maxAnisotropy = 1.0f;
 
         VkDebugUtilsMessengerEXT debugMessenger = VK_NULL_HANDLE;

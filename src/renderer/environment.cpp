@@ -83,14 +83,16 @@ namespace vpbr {
 
         VkPipeline createComputePipeline(VkDevice device, const char* shaderPath,
                                          VkPipelineLayout layout) {
-            auto code = readShaderFile(shaderPath);
-            VkShaderModule mod = createShaderModule(device, code);
-            ScopeExit releaseMod([&] { vkDestroyShaderModule(device, mod, nullptr); });
+            const auto code = readShaderFile(shaderPath);
+            VkShaderModuleCreateInfo modInfo{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+            modInfo.codeSize = code.size() * sizeof(uint32_t);
+            modInfo.pCode = code.data();
 
             VkComputePipelineCreateInfo info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
             info.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+            info.stage.pNext = &modInfo;
             info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-            info.stage.module = mod;
+            info.stage.module = VK_NULL_HANDLE;
             info.stage.pName = "main";
             info.layout = layout;
 
