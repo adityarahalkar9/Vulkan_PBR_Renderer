@@ -33,62 +33,68 @@ namespace vpbr {
         void handleInput(const SDL_Event& event, Camera& camera);
 
     private:
-        void createRenderPass(VulkanContext& ctx, Swapchain& swapchain);
-        void createShadowRenderPass(VulkanContext& ctx);
         void createDescriptorSetLayouts(VulkanContext& ctx);
         void createDefaultTextures(VulkanContext& ctx);
         void createShadowResources(VulkanContext& ctx);
+        void createHdrResources(VulkanContext& ctx, VkExtent2D extent);
         void createPipelines(VulkanContext& ctx, Swapchain& swapchain);
-        void createShadowPipeline(VulkanContext& ctx);
-        void createFramebuffers(VulkanContext& ctx, Swapchain& swapchain);
+        void createShadowPipelines(VulkanContext& ctx);
+        void createPostPipeline(VulkanContext& ctx, Swapchain& swapchain);
         void createUniformBuffers(VulkanContext& ctx, size_t imageCount);
         void createDescriptorPool(VulkanContext& ctx, size_t frameCount, size_t materials);
         void createGlobalDescriptorSets(VulkanContext& ctx, size_t imageCount);
         void createLightingDescriptorSet(VulkanContext& ctx);
-
+        void createPostDescriptorSet(VulkanContext& ctx);
+        void updatePostDescriptorSet(VulkanContext& ctx);
         void createMaterialDescriptorSets(VulkanContext& ctx, Scene& scene);
         void createCommandBuffers(VulkanContext& ctx);
         void createSyncObjects(VulkanContext& ctx);
+        void createPresentSemaphores(VulkanContext& ctx, size_t count);
 
         void updateUniformBuffers(VulkanContext& ctx, uint32_t imageIdx,
                                   Scene& scene, float aspect);
         void recordShadowPass(VkCommandBuffer cmd, Scene& scene);
-        void recordMainPass(VkCommandBuffer cmd, uint32_t imageIdx,
-                            Swapchain& swapchain, Scene& scene);
-
-        // Render passes
-        VkRenderPass renderPass = VK_NULL_HANDLE;
-        VkRenderPass shadowRenderPass = VK_NULL_HANDLE;
+        void recordMainPass(VkCommandBuffer cmd, Swapchain& swapchain, Scene& scene);
+        void recordPostPass(VkCommandBuffer cmd, uint32_t imageIdx, Swapchain& swapchain);
 
         // Descriptor layouts
         VkDescriptorSetLayout globalSetLayout = VK_NULL_HANDLE;
         VkDescriptorSetLayout materialSetLayout = VK_NULL_HANDLE;
         VkDescriptorSetLayout lightingSetLayout = VK_NULL_HANDLE;
+        VkDescriptorSetLayout postSetLayout = VK_NULL_HANDLE;
 
         // Pipelines
         VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
         VkPipelineLayout shadowPipelineLayout = VK_NULL_HANDLE;
+        VkPipelineLayout postPipelineLayout = VK_NULL_HANDLE;
         VkPipeline graphicsPipeline = VK_NULL_HANDLE;
+        VkPipeline graphicsMaskPipeline = VK_NULL_HANDLE;
+        VkPipeline graphicsBlendPipeline = VK_NULL_HANDLE;
+        VkPipeline skyboxPipeline = VK_NULL_HANDLE;
         VkPipeline shadowPipeline = VK_NULL_HANDLE;
+        VkPipeline shadowMaskPipeline = VK_NULL_HANDLE;
+        VkPipeline postPipeline = VK_NULL_HANDLE;
 
         // Descriptors
         VkDescriptorPool descriptorPool = VK_NULL_HANDLE;
         std::vector<VkDescriptorSet> globalDescriptorSets;
         VkDescriptorSet lightingDescriptorSet = VK_NULL_HANDLE;
+        VkDescriptorSet postDescriptorSet = VK_NULL_HANDLE;
 
-        // Framebuffers
-        std::vector<VkFramebuffer> framebuffers;
-        VkFramebuffer shadowFramebuffer = VK_NULL_HANDLE;
+        // Offscreen HDR color buffer
+        Image hdrImage;
+        static constexpr VkFormat HDR_FORMAT = VK_FORMAT_R16G16B16A16_SFLOAT;
 
         // Shadow map
         Image shadowMapImage;
         VkSampler shadowSampler = VK_NULL_HANDLE;
+        VkFormat shadowFormat = VK_FORMAT_D32_SFLOAT;
 
         // Uniform buffers
         std::vector<Buffer> cameraUBOs;
         std::vector<Buffer> lightsUBOs;
 
-        // Default textures
+        // Default textures & environment
         GpuTimer gpuTimer;
         uint32_t shadowSize = 2048;
         Environment environment;
@@ -106,18 +112,20 @@ namespace vpbr {
 
         // Input
         bool mouseCaptured = false;
+        bool panCaptured = false;
         bool keys[SDL_SCANCODE_COUNT] = {};
 
-        // Frame
+        // Frame & state
         uint32_t currentFrame = 0;
         bool framebufferResized = false;
-
         unsigned visibleCount = 0;
         int debugView = 0;
+        int toneMapper = 0;
         float exposureStops = 0.0f;
         bool shadowsEnabled = true;
         bool encodeSrgb = false;
-        void createPresentSemaphores(VulkanContext& ctx, size_t count);
+        glm::mat4 cachedView{1.0f};
+        glm::mat4 cachedViewProj{1.0f};
     };
 
 } // namespace vpbr

@@ -112,9 +112,9 @@ namespace vpbr {
         VkApplicationInfo appInfo{};
         appInfo.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
         appInfo.pApplicationName = "VulkanPBR";
-        appInfo.applicationVersion = VK_MAKE_VERSION(1, 0, 0);
+        appInfo.applicationVersion = VK_MAKE_VERSION(1, 2, 0);
         appInfo.pEngineName = "vpbr";
-        appInfo.engineVersion = VK_MAKE_VERSION(1, 0, 0);
+        appInfo.engineVersion = VK_MAKE_VERSION(1, 2, 0);
         appInfo.apiVersion = VK_API_VERSION_1_3;
 
         VkInstanceCreateInfo ci{};
@@ -195,19 +195,27 @@ namespace vpbr {
 
             if(props.apiVersion < VK_API_VERSION_1_3) continue;
 
+            VkPhysicalDeviceVulkan13Features feat13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+            VkPhysicalDeviceFeatures2 feat2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+            feat2.pNext = &feat13;
+            vkGetPhysicalDeviceFeatures2(dev, &feat2);
+            if(!feat13.dynamicRendering || !feat13.synchronization2) continue;
+
             uint32_t qFamilyCount = 0;
             vkGetPhysicalDeviceQueueFamilyProperties(dev, &qFamilyCount, nullptr);
             std::vector<VkQueueFamilyProperties> qFamilies(qFamilyCount);
             vkGetPhysicalDeviceQueueFamilyProperties(dev, &qFamilyCount, qFamilies.data());
 
-            bool hasGraphics = false, hasPresent = false;
+            bool hasGraphicsCompute = false, hasPresent = false;
             for(uint32_t i = 0; i < qFamilyCount; i++) {
-                if(qFamilies[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) hasGraphics = true;
+                if((qFamilies[i].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) ==
+                   (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT))
+                    hasGraphicsCompute = true;
                 VkBool32 present = VK_FALSE;
                 vkGetPhysicalDeviceSurfaceSupportKHR(dev, i, surface, &present);
                 if(present) hasPresent = true;
             }
-            if(!hasGraphics || !hasPresent) continue;
+            if(!hasGraphicsCompute || !hasPresent) continue;
 
             uint32_t extCount = 0;
             vkEnumerateDeviceExtensionProperties(dev, nullptr, &extCount, nullptr);
@@ -229,11 +237,15 @@ namespace vpbr {
             std::vector<VkSurfaceFormatKHR> formats(formatCount);
             VK_CHECK(vkGetPhysicalDeviceSurfaceFormatsKHR(dev, surface, &formatCount, formats.data()), "Surface formats");
             if(std::none_of(formats.begin(), formats.end(), Swapchain::supportsColorFormat)) continue;
+
             VkFormatProperties fp{};
             vkGetPhysicalDeviceFormatProperties(dev, VK_FORMAT_R16G16B16A16_SFLOAT, &fp);
-            constexpr auto probeFeatures = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+            constexpr auto hdrFeatures = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+                VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+                VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT |
+                VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
                 VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
-            if((fp.optimalTilingFeatures & probeFeatures) != probeFeatures) continue;
+            if((fp.optimalTilingFeatures & hdrFeatures) != hdrFeatures) continue;
 
             int score = 10;
             if(props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) score += 1000;
@@ -264,7 +276,8 @@ namespace vpbr {
         int gFamily = -1, pFamily = -1, tFamily = -1;
 
         for(uint32_t i = 0; i < qFamilyCount; i++) {
-            if(qFamilies[i].queueFlags & VK_QUEUE_GRAPHICS_BIT && gFamily == -1) {
+            if((qFamilies[i].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) ==
+               (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT) && gFamily == -1) {
                 gFamily = static_cast<int>(i);
             }
             VkBool32 present = VK_FALSE;
@@ -300,7 +313,21 @@ namespace vpbr {
             queueInfos.push_back(qi);
         }
 
+        VkPhysicalDeviceFeatures supported{};
+        vkGetPhysicalDeviceFeatures(physicalDevice, &supported);
         VkPhysicalDeviceFeatures features{};
+        if(supported.samplerAnisotropy) {
+            features.samplerAnisotropy = VK_TRUE;
+            maxAnisotropy = std::min(16.0f, deviceProperties.limits.maxSamplerAnisotropy);
+        }
+        if(supported.depthClamp) {
+            features.depthClamp = VK_TRUE;
+            depthClampEnabled = true;
+        }
+
+        VkPhysicalDeviceVulkan13Features feat13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+        feat13.dynamicRendering = VK_TRUE;
+        feat13.synchronization2 = VK_TRUE;
 
         std::vector<const char*> deviceExtensions = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
 
@@ -315,6 +342,7 @@ namespace vpbr {
 
         VkDeviceCreateInfo ci{};
         ci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        ci.pNext = &feat13;
         ci.queueCreateInfoCount = static_cast<uint32_t>(queueInfos.size());
         ci.pQueueCreateInfos = queueInfos.data();
         ci.pEnabledFeatures = &features;
@@ -327,8 +355,9 @@ namespace vpbr {
         vkGetDeviceQueue(device, presentQueueFamily, 0, &presentQueue);
         vkGetDeviceQueue(device, transferQueueFamily, 0, &transferQueue);
 
-        LOG_INFO("Device created (GQ:%u PQ:%u TQ:%u)",
-                 graphicsQueueFamily, presentQueueFamily, transferQueueFamily);
+        LOG_INFO("Device created (GQ:%u PQ:%u TQ:%u, aniso:%.0fx, depthClamp:%s, dynamicRendering:on, sync2:on)",
+                 graphicsQueueFamily, presentQueueFamily, transferQueueFamily,
+                 maxAnisotropy, depthClampEnabled ? "on" : "off");
     }
 
     void VulkanContext::createCommandPools() {

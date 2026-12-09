@@ -113,7 +113,12 @@ def run_suite(exe, root):
     doc = json.loads((root/"external.gltf").read_text())
     doc["materials"][0]["alphaMode"] = "BLEND"
     (root/"blend.gltf").write_text(json.dumps(doc))
-    run("--model", "blend.gltf", "--frames", "1", error="BLEND")
+    bw, bh, brgb = capture("--model", "blend.gltf", "--view", "albedo", "--frames", "2")
+    def bpixel(x, y):
+        offset = (bw * y + x) * 3
+        return brgb[offset:offset + 3]
+    assert bpixel(bw // 2 - bw // 10, bh // 2) == bpixel(0, 0), "transparent side should show background"
+    assert bpixel(bw // 2 + bw // 10, bh // 2) != bpixel(0, 0), "opaque side of blended mesh is missing"
     doc["materials"][0]["alphaMode"] = "MASK"
     # The first primitive has already allocated textures and geometry when the second fails.
     doc["meshes"][0]["primitives"].append(dict(doc["meshes"][0]["primitives"][0], mode=1))
@@ -126,7 +131,7 @@ def run_suite(exe, root):
     doc["buffers"][0]["uri"] = "../outside.bin"
     (root/"escape.gltf").write_text(json.dumps(doc))
     run("--model", "escape.gltf", "--frames", "1", error="leaves asset directory")
-    print("Passed display resize, frame capture, exposure, shadow, HDR and textured asset checks.")
+    print("Passed display resize, frame capture, exposure, shadow, HDR, alpha-blend and textured asset checks.")
 
 
 if __name__ == "__main__":

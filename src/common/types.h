@@ -42,11 +42,14 @@ namespace vpbr {
         alignas(16) glm::mat4 view;
         alignas(16) glm::mat4 proj;
         alignas(16) glm::mat4 viewProj;
+        alignas(16) glm::mat4 invViewProj;
         alignas(16) glm::vec4 cameraPos;
         alignas(4) float exposure;
         alignas(4) int debugView;
         alignas(4) int shadowsEnabled;
         alignas(4) int encodeSrgb;
+        alignas(4) int toneMapper;
+        alignas(4) int padding[3];
     };
 
     struct LightUBOData {
@@ -73,12 +76,14 @@ namespace vpbr {
         int doubleSided = 0;
     };
 
-    static_assert(sizeof(CameraUBO) == 224 && offsetof(CameraUBO, debugView) == 212);
+    static_assert(sizeof(CameraUBO) == 304 && offsetof(CameraUBO, debugView) == 276);
     static_assert(sizeof(LightUBOData) == 112 && offsetof(LightsUBO, numLights) == 448);
     static_assert(sizeof(PBRMaterialParams) == 64);
 
     struct ModelPushConstant {
         glm::mat4 model;
+        glm::mat4 normalMatrix;
     };
+    static_assert(sizeof(ModelPushConstant) == 128);
 
 } // namespace vpbr

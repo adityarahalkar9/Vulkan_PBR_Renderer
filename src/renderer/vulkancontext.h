@@ -35,8 +35,10 @@ namespace vpbr {
 
         VmaAllocator allocator = VK_NULL_HANDLE;
 
-        VkPhysicalDeviceProperties      deviceProperties{};
+        VkPhysicalDeviceProperties       deviceProperties{};
         VkPhysicalDeviceMemoryProperties memoryProperties{};
+        bool depthClampEnabled = false;
+        float maxAnisotropy = 1.0f;
 
         VkDebugUtilsMessengerEXT debugMessenger = VK_NULL_HANDLE;
 

@@ -4,6 +4,8 @@
 #include <vk_mem_alloc.h>
 #include <glm/glm.hpp>
 #include <glm/gtc/matrix_transform.hpp>
+#include <array>
+#include <cmath>
 #include <vector>
 #include <string>
 
@@ -16,8 +18,11 @@
 
 namespace vpbr {
 
+    enum class AlphaMode { Opaque, Mask, Blend };
+
     struct Material {
         std::array<int, 5> textureIds{-1, -1, -1, -1, -1};
+        AlphaMode alphaMode = AlphaMode::Opaque;
 
         PBRMaterialParams params;
         Buffer paramsUBO;
@@ -26,19 +31,29 @@ namespace vpbr {
         std::string name;
     };
 
-    struct Mesh {
-        Buffer vertexBuffer;
-        Buffer indexBuffer;
+    struct MeshAsset {
+        uint32_t firstIndex = 0;
         uint32_t indexCount = 0;
+        int32_t vertexOffset = 0;
         uint32_t vertexCount = 0;
-        Transform transform;
         Bounds bounds;
+    };
+
+    struct MeshInstance {
+        size_t assetIndex = 0;
         int materialIndex = -1;
+        glm::mat4 model{1.0f};
+        glm::mat4 normalMatrix{1.0f};
+        bool mirrored = false;
         std::string name;
 
-        void destroy(VulkanContext& ctx) {
-            vertexBuffer.destroy(ctx.allocator);
-            indexBuffer.destroy(ctx.allocator);
+        void setModel(const glm::mat4& m) {
+            model = m;
+            const glm::mat3 linear(m);
+            const float det = glm::determinant(linear);
+            mirrored = det < 0.0f;
+            normalMatrix = glm::mat4(glm::transpose(glm::inverse(linear)));
+            normalMatrix[3][3] = mirrored ? -1.0f : 1.0f;
         }
     };
 
@@ -48,6 +63,11 @@ namespace vpbr {
         glm::vec3 up = glm::vec3(0.0f, 1.0f, 0.0f);
         glm::vec3 right = glm::vec3(1.0f, 0.0f, 0.0f);
         glm::vec3 worldUp = glm::vec3(0.0f, 1.0f, 0.0f);
+
+        // Orbit mode state
+        bool orbitMode = false;
+        glm::vec3 orbitTarget = glm::vec3(0.0f, 1.5f, 0.0f);
+        float orbitDistance = 5.0f;
 
         float yaw = -90.0f;
         float pitch = 0.0f;
@@ -71,12 +91,27 @@ namespace vpbr {
 
         void updateCameraVectors() {
             glm::vec3 f;
-            f.x = cos(glm::radians(yaw)) * cos(glm::radians(pitch));
-            f.y = sin(glm::radians(pitch));
-            f.z = sin(glm::radians(yaw)) * cos(glm::radians(pitch));
+            f.x = std::cos(glm::radians(yaw)) * std::cos(glm::radians(pitch));
+            f.y = std::sin(glm::radians(pitch));
+            f.z = std::sin(glm::radians(yaw)) * std::cos(glm::radians(pitch));
             front = glm::normalize(f);
             right = glm::normalize(glm::cross(front, worldUp));
             up = glm::normalize(glm::cross(right, front));
+            if(orbitMode) {
+                position = orbitTarget - front * orbitDistance;
+            }
+        }
+
+        void setOrbitMode(bool enable) {
+            if(enable == orbitMode) return;
+            orbitMode = enable;
+            if(orbitMode) {
+                orbitDistance = std::max(0.5f, glm::length(orbitTarget - position));
+                const glm::vec3 dir = glm::normalize(orbitTarget - position);
+                pitch = glm::degrees(std::asin(std::clamp(dir.y, -0.999f, 0.999f)));
+                yaw = glm::degrees(std::atan2(dir.z, dir.x));
+                updateCameraVectors();
+            }
         }
     };
 
@@ -90,11 +125,18 @@ namespace vpbr {
     class Scene {
     public:
         void loadDefaultScene(VulkanContext& ctx);
+        void uploadGeometry(VulkanContext& ctx,
+                            const std::vector<Vertex>& vertices,
+                            const std::vector<uint32_t>& indices);
         void cleanup(VulkanContext& ctx);
 
         void addStudioLights();
+
+        Buffer vertexBuffer;
+        Buffer indexBuffer;
         std::vector<Image> textures;
-        std::vector<Mesh> meshes;
+        std::vector<MeshAsset> meshAssets;
+        std::vector<MeshInstance> meshes;
         std::vector<Material> materials;
         std::vector<Light> lights;
         Camera camera;

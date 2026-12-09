@@ -1,9 +1,9 @@
 #include "renderer/mesh_loader.h"
 #include "utils/logger.h"
+#include "utils/vulkanutils.h"
 
 #include <cmath>
 #include <cstring>
-#include "utils/vulkanutils.h"
 #include <stdexcept>
 
 #ifndef M_PI
@@ -21,37 +21,37 @@ namespace vpbr {
         auto addFace = [&](const glm::vec3& normal,
                            const glm::vec3& up,
                            const glm::vec3& right) {
-                               uint32_t base = static_cast<uint32_t>(vertices.size());
-                               glm::vec3 tangent = glm::normalize(right);
+            uint32_t base = static_cast<uint32_t>(vertices.size());
+            glm::vec3 tangent = glm::normalize(right);
 
-                               std::array<glm::vec3, 4> corners = {
-                                   -right * h - up * h,
-                                    right * h - up * h,
-                                    right * h + up * h,
-                                   -right * h + up * h
-                               };
-
-                               std::array<glm::vec2, 4> uvs = {
-                                    glm::vec2(0.0f, 0.0f),
-                                    glm::vec2(1.0f, 0.0f),
-                                    glm::vec2(1.0f, 1.0f),
-                                    glm::vec2(0.0f, 1.0f)
-                               };
-
-                               for(int i = 0; i < 4; i++) {
-                                   Vertex v;
-                                   v.position = corners[i] + normal * h;
-                                   v.normal = normal;
-                                   v.texCoord = uvs[i];
-                                   v.tangent = glm::vec4(tangent, 1.0f);
-                                   vertices.push_back(v);
-                               }
-
-                               indices.insert(indices.end(), {
-                                   base, base + 1, base + 2,
-                                   base, base + 2, base + 3
-                                              });
+            std::array<glm::vec3, 4> corners = {
+                -right * h - up * h,
+                 right * h - up * h,
+                 right * h + up * h,
+                -right * h + up * h
             };
+
+            std::array<glm::vec2, 4> uvs = {
+                glm::vec2(0.0f, 0.0f),
+                glm::vec2(1.0f, 0.0f),
+                glm::vec2(1.0f, 1.0f),
+                glm::vec2(0.0f, 1.0f)
+            };
+
+            for(int i = 0; i < 4; i++) {
+                Vertex v;
+                v.position = corners[i] + normal * h;
+                v.normal = normal;
+                v.texCoord = uvs[i];
+                v.tangent = glm::vec4(tangent, 1.0f);
+                vertices.push_back(v);
+            }
+
+            indices.insert(indices.end(), {
+                base, base + 1, base + 2,
+                base, base + 2, base + 3
+            });
+        };
 
         addFace(glm::vec3(0, 0, 1), glm::vec3(0, 1, 0), glm::vec3(1, 0, 0));
         addFace(glm::vec3(0, 0, -1), glm::vec3(0, 1, 0), glm::vec3(-1, 0, 0));
@@ -129,46 +129,45 @@ namespace vpbr {
         return {vertices, indices};
     }
 
-    void MeshLoader::uploadMesh(VulkanContext& ctx, Mesh& mesh,
-                                const std::vector<Vertex>& vertices,
-                                const std::vector<uint32_t>& indices)
-    {
+    void MeshLoader::uploadBuffers(VulkanContext& ctx,
+                                   Buffer& vertexBuffer, Buffer& indexBuffer,
+                                   const std::vector<Vertex>& vertices,
+                                   const std::vector<uint32_t>& indices) {
         if(vertices.empty() || indices.empty() || indices.size() > UINT32_MAX || vertices.size() > UINT32_MAX)
             throw std::invalid_argument("Invalid mesh size");
-        for(const auto& vertex : vertices) mesh.bounds.include(vertex.position);
-        mesh.vertexCount = static_cast<uint32_t>(vertices.size());
-        mesh.indexCount = static_cast<uint32_t>(indices.size());
 
-        VkDeviceSize vertexSize = sizeof(Vertex) * vertices.size();
-        mesh.vertexBuffer.create(ctx.allocator, vertexSize,
-                                 VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
-                                 VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                 VMA_MEMORY_USAGE_GPU_ONLY);
+        const VkDeviceSize vertexSize = sizeof(Vertex) * vertices.size();
+        vertexBuffer.create(ctx.allocator, vertexSize,
+                            VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                            VMA_MEMORY_USAGE_GPU_ONLY);
 
-        VkDeviceSize indexSize = sizeof(uint32_t) * indices.size();
-        mesh.indexBuffer.create(ctx.allocator, indexSize,
-                                VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
-                                VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                VMA_MEMORY_USAGE_GPU_ONLY);
+        const VkDeviceSize indexSize = sizeof(uint32_t) * indices.size();
+        indexBuffer.create(ctx.allocator, indexSize,
+                           VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                           VMA_MEMORY_USAGE_GPU_ONLY);
 
         Buffer staging;
-        staging.create(ctx.allocator, vertexSize + indexSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VMA_MEMORY_USAGE_CPU_ONLY);
-        auto* dst = static_cast<std::byte*>(staging.map(ctx.allocator));
+        staging.createHostVisible(ctx.allocator, vertexSize + indexSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+        auto* dst = static_cast<std::byte*>(staging.mappedData);
         std::memcpy(dst, vertices.data(), static_cast<size_t>(vertexSize));
         std::memcpy(dst + vertexSize, indices.data(), static_cast<size_t>(indexSize));
-        VkResult flushed = vmaFlushAllocation(ctx.allocator, staging.allocation, 0, staging.size);
-        staging.unmap(ctx.allocator);
-        VK_CHECK(flushed, "Mesh staging upload");
+        VK_CHECK(vmaFlushAllocation(ctx.allocator, staging.allocation, 0, staging.size), "Mesh staging flush");
 
         auto cmd = ctx.beginSingleTimeCommands();
         VkBufferCopy vertexCopy{0, 0, vertexSize}, indexCopy{vertexSize, 0, indexSize};
-        vkCmdCopyBuffer(cmd, staging.buffer, mesh.vertexBuffer.buffer, 1, &vertexCopy);
-        vkCmdCopyBuffer(cmd, staging.buffer, mesh.indexBuffer.buffer, 1, &indexCopy);
-        VkMemoryBarrier ready{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-        ready.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        ready.dstAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT;
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT,
-                             0, 1, &ready, 0, nullptr, 0, nullptr);
+        vkCmdCopyBuffer(cmd, staging.buffer, vertexBuffer.buffer, 1, &vertexCopy);
+        vkCmdCopyBuffer(cmd, staging.buffer, indexBuffer.buffer, 1, &indexCopy);
+
+        VkMemoryBarrier2 ready{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+        ready.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+        ready.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        ready.dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT;
+        ready.dstAccessMask = VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_2_INDEX_READ_BIT;
+        VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        dep.memoryBarrierCount = 1;
+        dep.pMemoryBarriers = &ready;
+        vkCmdPipelineBarrier2(cmd, &dep);
+
         ctx.endSingleTimeCommands(cmd);
     }
 

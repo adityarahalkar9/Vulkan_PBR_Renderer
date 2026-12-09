@@ -15,7 +15,5 @@ layout(set = 1, binding = 5) uniform MaterialUBO {
 } material;
 
 void main() {
-    if (!gl_FrontFacing && material.doubleSided == 0) discard;
-    if (material.alphaCutoff >= 0.0 &&
-        texture(baseColorMap, uv).a * material.baseColorFactor.a * alpha < material.alphaCutoff) discard;
+    if (texture(baseColorMap, uv).a * material.baseColorFactor.a * alpha < material.alphaCutoff) discard;
 }

@@ -364,3 +364,5 @@ FodyWeavers.xsd
 
 # vcpkg
 vcpkg_installed/
+# CMake build directories
+build/

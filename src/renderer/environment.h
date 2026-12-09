@@ -5,7 +5,7 @@
 
 namespace vpbr {
     struct Environment {
-        Image irradiance, reflection, brdf;
+        Image envCubemap, irradiance, reflection, brdf;
         void create(VulkanContext& ctx, const std::filesystem::path& panorama, float intensity);
         void destroy(VulkanContext& ctx);
     };

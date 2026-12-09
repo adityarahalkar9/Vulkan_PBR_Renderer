@@ -8,11 +8,13 @@
 #include "scene/scene.h"
 #include "utils/logger.h"
 
+#include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/type_ptr.hpp>
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <fstream>
+#include <future>
 #include <map>
 #include <memory>
 #include <numeric>
@@ -122,13 +124,24 @@ namespace vpbr {
             return sampling;
         }
 
+        struct PendingTexture {
+            Bytes ownedBytes;
+            std::span<const unsigned char> viewBytes;
+            VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
+            Sampling sampling{};
+        };
+
         struct Import {
             Scene& scene;
             VulkanContext& ctx;
             const cgltf_data& data;
             fs::path directory;
             std::map<std::pair<size_t, VkFormat>, int> textures;
+            std::vector<PendingTexture> pendingTextures;
             std::map<const cgltf_material*, int> materials;
+            std::map<const cgltf_primitive*, size_t> primitiveAssets;
+            std::vector<Vertex> allVertices;
+            std::vector<uint32_t> allIndices;
             size_t verticesLeft = maxVertices;
             size_t indicesLeft = maxIndices;
 
@@ -139,18 +152,24 @@ namespace vpbr {
                 if(auto found = textures.find(key); found != textures.end()) return found->second;
                 const auto* image = view.texture->image;
                 require(image, "missing PNG/JPEG texture source");
-                Bytes external;
-                std::span<const unsigned char> bytes;
+
+                PendingTexture pending{};
+                pending.format = format;
+                pending.sampling = samplerFor(view.texture->sampler);
                 if(image->buffer_view) {
-                    bytes = {cgltf_buffer_view_data(image->buffer_view), image->buffer_view->size};
+                    pending.viewBytes = {cgltf_buffer_view_data(image->buffer_view), image->buffer_view->size};
                 }
                 else {
                     require(image->uri, "missing image URI");
-                    external = readUri(directory, image->uri);
-                    bytes = external;
+                    pending.ownedBytes = readUri(directory, image->uri);
+                    pending.viewBytes = pending.ownedBytes;
                 }
-                int id = static_cast<int>(scene.textures.size());
-                TextureLoader::loadEncoded(bytes, scene.textures.emplace_back(), ctx, format, samplerFor(view.texture->sampler));
+
+                int id = static_cast<int>(pendingTextures.size());
+                pendingTextures.push_back(std::move(pending));
+                if(!pendingTextures.back().ownedBytes.empty()) {
+                    pendingTextures.back().viewBytes = pendingTextures.back().ownedBytes;
+                }
                 textures.emplace(key, id);
                 return id;
             }
@@ -160,7 +179,6 @@ namespace vpbr {
                 const int index = static_cast<int>(scene.materials.size());
                 auto& m = scene.materials.emplace_back();
                 if(source) {
-                    require(source->alpha_mode != cgltf_alpha_mode_blend, "alpha BLEND materials are unsupported");
                     m.name = source->name ? source->name : "Material";
                     const auto& pbr = source->pbr_metallic_roughness;
                     if(source->has_pbr_metallic_roughness) {
@@ -169,7 +187,18 @@ namespace vpbr {
                         m.params.roughnessFactor = pbr.roughness_factor;
                     }
                     m.params.emissiveFactor = glm::vec4(glm::make_vec3(source->emissive_factor), 0);
-                    m.params.alphaCutoff = source->alpha_mode == cgltf_alpha_mode_mask ? source->alpha_cutoff : -1.0f;
+                    if(source->alpha_mode == cgltf_alpha_mode_mask) {
+                        m.alphaMode = AlphaMode::Mask;
+                        m.params.alphaCutoff = source->alpha_cutoff;
+                    }
+                    else if(source->alpha_mode == cgltf_alpha_mode_blend) {
+                        m.alphaMode = AlphaMode::Blend;
+                        m.params.alphaCutoff = -1.0f;
+                    }
+                    else {
+                        m.alphaMode = AlphaMode::Opaque;
+                        m.params.alphaCutoff = -1.0f;
+                    }
                     m.params.doubleSided = source->double_sided;
                     m.params.normalScale = source->normal_texture.scale;
                     m.params.occlusionStrength = source->occlusion_texture.scale;
@@ -183,7 +212,11 @@ namespace vpbr {
                 return index;
             }
 
-            void primitive(const cgltf_primitive& prim, const glm::mat4& world, const char* name) {
+            size_t buildPrimitiveAsset(const cgltf_primitive& prim, int matId) {
+                if(auto found = primitiveAssets.find(&prim); found != primitiveAssets.end()) {
+                    return found->second;
+                }
+
                 require(prim.type == cgltf_primitive_type_triangles && !prim.targets_count &&
                         !prim.has_draco_mesh_compression, "expected an uncompressed static triangle primitive");
                 auto attr = [&](cgltf_attribute_type type) { return cgltf_find_accessor(&prim, type, 0); };
@@ -196,6 +229,12 @@ namespace vpbr {
                 require((!normals || normals->type == cgltf_type_vec3) && (!tangents || tangents->type == cgltf_type_vec4) &&
                         (!uv || uv->type == cgltf_type_vec2) && (!colors || colors->type == cgltf_type_vec3 ||
                                                                  colors->type == cgltf_type_vec4), "unexpected vertex attribute shape");
+
+                if(!uv) {
+                    const auto& slots = scene.materials[matId].textureIds;
+                    require(std::all_of(slots.begin(), slots.end(), [](int slot) { return slot < 0; }), "missing TEXCOORD_0");
+                }
+
                 const size_t count = positions->count;
                 const size_t elements = prim.indices ? prim.indices->count : count;
                 const size_t expanded = normals ? count : std::max(count, elements);
@@ -203,34 +242,24 @@ namespace vpbr {
                         "invalid triangle count or scene exceeds geometry budget");
                 indicesLeft -= elements;
                 verticesLeft -= expanded;
-                const glm::mat3 linear(world);
-                const float det = glm::determinant(linear);
-                require(std::isfinite(det) && det != 0.0f, "singular node transform");
-                const glm::mat3 normalMatrix = glm::transpose(glm::inverse(linear));
+
                 std::vector<Vertex> vertices(count);
                 auto read = [](const cgltf_accessor* a, size_t i, float* out, size_t size) {
                     require(cgltf_accessor_read_float(a, i, out, size), "invalid vertex attribute");
-                    require(std::all_of(out, out + size, [](float x){ return std::isfinite(x); }), "non-finite attribute");
-                    };
+                    require(std::all_of(out, out + size, [](float x) { return std::isfinite(x); }), "non-finite attribute");
+                };
                 for(size_t i = 0; i < count; ++i) {
                     auto& v = vertices[i];
                     read(positions, i, &v.position.x, 3);
-                    v.position = glm::vec3(world * glm::vec4(v.position, 1));
-                    require(std::isfinite(v.position.x) && std::isfinite(v.position.y) && std::isfinite(v.position.z),
-                            "non-finite transformed position");
                     v.normal = {0, 1, 0};
                     v.tangent = glm::vec4(0);
                     v.texCoord = glm::vec2(0);
                     if(normals) {
                         read(normals, i, &v.normal.x, 3);
-                        auto n = normalMatrix * v.normal;
-                        require(glm::dot(n, n) > 0, "zero vertex normal");
-                        v.normal = glm::normalize(n);
+                        require(glm::dot(v.normal, v.normal) > 0, "zero vertex normal");
+                        v.normal = glm::normalize(v.normal);
                     }
-                    if(tangents) {
-                        read(tangents, i, &v.tangent.x, 4);
-                        v.tangent = glm::vec4(linear * glm::vec3(v.tangent), v.tangent.w * (det < 0 ? -1.f : 1.f));
-                    }
+                    if(tangents) read(tangents, i, &v.tangent.x, 4);
                     if(uv) read(uv, i, &v.texCoord.x, 2);
                     if(colors) read(colors, i, &v.color.x, colors->type == cgltf_type_vec4 ? 4 : 3);
                 }
@@ -241,10 +270,10 @@ namespace vpbr {
                             "invalid index accessor");
                 }
                 else std::iota(indices.begin(), indices.end(), 0u);
+
                 std::vector<Vertex> flat;
                 if(!normals) flat.reserve(elements);
                 for(size_t i = 0; i < elements; i += 3) {
-                    if(det < 0) std::swap(indices[i + 1], indices[i + 2]);
                     for(size_t j = 0; j < 3; ++j) require(indices[i + j] < count, "index exceeds vertex count");
                     if(!normals) {
                         auto a = vertices[indices[i]], b = vertices[indices[i + 1]], c = vertices[indices[i + 2]];
@@ -257,15 +286,35 @@ namespace vpbr {
                     vertices.swap(flat);
                     std::iota(indices.begin(), indices.end(), 0u);
                 }
-                const int id = material(prim.material);
-                if(!uv) {
-                    const auto& slots = scene.materials[id].textureIds;
-                    require(std::all_of(slots.begin(), slots.end(), [](int slot){ return slot < 0; }), "missing TEXCOORD_0");
-                }
-                auto& mesh = scene.meshes.emplace_back();
-                mesh.materialIndex = id;
-                mesh.name = name ? name : "Mesh";
-                MeshLoader::uploadMesh(ctx, mesh, vertices, indices);
+
+                MeshAsset asset{};
+                asset.vertexOffset = static_cast<int32_t>(allVertices.size());
+                asset.vertexCount = static_cast<uint32_t>(vertices.size());
+                asset.firstIndex = static_cast<uint32_t>(allIndices.size());
+                asset.indexCount = static_cast<uint32_t>(indices.size());
+                for(const auto& v : vertices) asset.bounds.include(v.position);
+
+                allVertices.insert(allVertices.end(), vertices.begin(), vertices.end());
+                allIndices.insert(allIndices.end(), indices.begin(), indices.end());
+
+                const size_t assetId = scene.meshAssets.size();
+                scene.meshAssets.push_back(asset);
+                primitiveAssets.emplace(&prim, assetId);
+                return assetId;
+            }
+
+            void primitive(const cgltf_primitive& prim, const glm::mat4& world, const char* name) {
+                const float det = glm::determinant(glm::mat3(world));
+                require(std::isfinite(det) && det != 0.0f, "singular node transform");
+                const int matId = material(prim.material);
+                const size_t assetId = buildPrimitiveAsset(prim, matId);
+
+                MeshInstance inst{};
+                inst.assetIndex = assetId;
+                inst.materialIndex = matId;
+                inst.model = world;
+                inst.name = name ? name : "Mesh";
+                scene.meshes.push_back(std::move(inst));
             }
         };
     }
@@ -280,6 +329,7 @@ namespace vpbr {
         auto& data = *raw;
         if(data.extensions_required_count)
             throw std::runtime_error(std::string("Unsupported required glTF extension: ") + data.extensions_required[0]);
+
         std::vector<Bytes> buffers(data.buffers_count);
         size_t budget = maxFile;
         for(size_t i = 0; i < data.buffers_count; ++i) {
@@ -298,7 +348,8 @@ namespace vpbr {
         }
         checkRanges(data);
         require(cgltf_validate(raw) == cgltf_result_success, "asset validation failed");
-        Import loader{scene, ctx, data, root,{},{}};
+
+        Import loader{scene, ctx, data, root, {}, {}, {}, {}, {}, {}};
         std::vector<const cgltf_node*> nodes;
         const cgltf_scene* selected = data.scene ? data.scene : (data.scenes_count ? &data.scenes[0] : nullptr);
         if(selected) {
@@ -307,6 +358,7 @@ namespace vpbr {
         else {
             for(size_t i = data.nodes_count; i > 0; --i) if(!data.nodes[i - 1].parent) nodes.push_back(&data.nodes[i - 1]);
         }
+
         while(!nodes.empty()) {
             const auto* node = nodes.back();
             nodes.pop_back();
@@ -319,17 +371,54 @@ namespace vpbr {
                 loader.primitive(node->mesh->primitives[i], world, node->name ? node->name : node->mesh->name);
         }
         require(!scene.meshes.empty(), "selected scene contains no triangles");
+
+        // Compute world bounds across all instances and normalize to studio lighting scale.
         Bounds bounds;
-        for(const auto& mesh : scene.meshes) { bounds.include(mesh.bounds.low); bounds.include(mesh.bounds.high); }
+        for(const auto& inst : scene.meshes) {
+            const auto& b = scene.meshAssets[inst.assetIndex].bounds;
+            for(unsigned i = 0; i < 8; ++i) {
+                const glm::vec3 corner(
+                    i & 1 ? b.high.x : b.low.x,
+                    i & 2 ? b.high.y : b.low.y,
+                    i & 4 ? b.high.z : b.low.z);
+                const glm::vec3 w = glm::vec3(inst.model * glm::vec4(corner, 1.0f));
+                require(std::isfinite(w.x) && std::isfinite(w.y) && std::isfinite(w.z), "non-finite transformed position");
+                bounds.include(w);
+            }
+        }
         auto size = bounds.high - bounds.low;
         float span = std::max({size.x, size.y, size.z});
         require(std::isfinite(span) && span > 0, "empty or invalid scene bounds");
         auto center = bounds.low + size * 0.5f;
-        for(auto& mesh : scene.meshes) {
-            mesh.transform.scale = glm::vec3(3.0f / span);
-            mesh.transform.position = glm::vec3(0, 1.5f, 0) - center * mesh.transform.scale;
+        const float s = 3.0f / span;
+        const glm::mat4 normalize = glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, 1.5f, 0.0f) - center * s) *
+            glm::scale(glm::mat4(1.0f), glm::vec3(s));
+
+        for(auto& inst : scene.meshes) {
+            inst.setModel(normalize * inst.model);
         }
+
+        // Parallel PNG/JPEG decoding followed by a single batched GPU texture upload.
+        if(!loader.pendingTextures.empty()) {
+            const uint32_t maxDim = ctx.deviceProperties.limits.maxImageDimension2D;
+            std::vector<std::future<DecodedTexture>> tasks;
+            tasks.reserve(loader.pendingTextures.size());
+            for(const auto& p : loader.pendingTextures) {
+                tasks.push_back(std::async(std::launch::async, [&, maxDim]() {
+                    return TextureLoader::decodeEncoded(p.viewBytes, maxDim, p.format, p.sampling);
+                }));
+            }
+            std::vector<DecodedTexture> decoded;
+            decoded.reserve(tasks.size());
+            for(auto& f : tasks) decoded.push_back(f.get());
+            TextureLoader::uploadBatch(ctx, decoded, scene.textures);
+        }
+
+        // Upload all deduplicated scene geometry in one staging transfer.
+        scene.uploadGeometry(ctx, loader.allVertices, loader.allIndices);
+        scene.camera.orbitTarget = glm::vec3(0.0f, 1.5f, 0.0f);
         scene.addStudioLights();
-        LOG_INFO("Loaded %zu primitives, %zu materials, %zu textures", scene.meshes.size(), scene.materials.size(), scene.textures.size());
+        LOG_INFO("Loaded %zu instances (%zu unique primitives), %zu materials, %zu textures",
+                 scene.meshes.size(), scene.meshAssets.size(), scene.materials.size(), scene.textures.size());
     }
 }

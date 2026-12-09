@@ -32,9 +32,11 @@ namespace vpbr {
         static bool supportsColorFormat(const VkSurfaceFormatKHR& f);
 
     private:
-        void createSwapchain(VulkanContext& ctx, uint32_t width, uint32_t height);
+        void createSwapchain(VulkanContext& ctx, uint32_t width, uint32_t height,
+                             VkSwapchainKHR oldSwapchain = VK_NULL_HANDLE);
         void createImageViews(VkDevice device);
         void createDepthResources(VulkanContext& ctx);
+        void cleanupViewsAndDepth(VulkanContext& ctx);
         void cleanupSwapchain(VulkanContext& ctx);
 
         VkSurfaceFormatKHR chooseFormat(const std::vector<VkSurfaceFormatKHR>& formats);

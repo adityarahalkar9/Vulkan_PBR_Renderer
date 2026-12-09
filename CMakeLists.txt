@@ -1,5 +1,5 @@
-﻿cmake_minimum_required(VERSION 3.25)
-project(VulkanPBR VERSION 1.1.0 LANGUAGES CXX)
+cmake_minimum_required(VERSION 3.25)
+project(VulkanPBR VERSION 1.2.0 LANGUAGES CXX)
 
 find_package(Vulkan 1.3 REQUIRED)
 find_package(SDL3 CONFIG REQUIRED)
@@ -37,7 +37,12 @@ target_link_libraries(VulkanPBR PRIVATE Vulkan::Vulkan SDL3::SDL3 glm::glm GPUOp
 # Keep each configuration self-contained and make shader-only edits rebuild the runtime files.
 set(runtime_dir "${CMAKE_BINARY_DIR}/bin/$<CONFIG>")
 set_target_properties(VulkanPBR PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${runtime_dir}")
-foreach(shader IN ITEMS pbr.vert pbr.frag shadow.vert shadow.frag)
+foreach(shader IN ITEMS
+    pbr.vert pbr.frag
+    shadow.vert shadow.frag
+    skybox.vert skybox.frag
+    post.vert post.frag
+    ibl_equirect_to_cube.comp ibl_irradiance.comp ibl_prefilter.comp ibl_brdf.comp)
     set(source "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${shader}")
     set(output "${runtime_dir}/shaders/${shader}.spv")
     add_custom_command(OUTPUT "${output}"
@@ -46,6 +51,15 @@ foreach(shader IN ITEMS pbr.vert pbr.frag shadow.vert shadow.frag)
         DEPENDS "${source}" VERBATIM)
     list(APPEND shaders "${output}")
 endforeach()
+
+set(pbr_mask_source "${CMAKE_CURRENT_SOURCE_DIR}/shaders/pbr.frag")
+set(pbr_mask_output "${runtime_dir}/shaders/pbr_mask.frag.spv")
+add_custom_command(OUTPUT "${pbr_mask_output}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${runtime_dir}/shaders"
+    COMMAND "${GLSLANG_VALIDATOR}" --target-env vulkan1.3 -V -DALPHA_MASK "${pbr_mask_source}" -o "${pbr_mask_output}"
+    DEPENDS "${pbr_mask_source}" VERBATIM)
+list(APPEND shaders "${pbr_mask_output}")
+
 add_custom_target(compile_shaders DEPENDS ${shaders})
 add_dependencies(VulkanPBR compile_shaders)
 

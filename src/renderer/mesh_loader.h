@@ -6,7 +6,6 @@
 
 #include "common/types.h"
 #include "memory/buffer.h"
-#include "scene/scene.h"
 #include "renderer/vulkancontext.h"
 
 namespace vpbr {
@@ -22,9 +21,10 @@ namespace vpbr {
         static std::pair<std::vector<Vertex>, std::vector<uint32_t>>
             createSphere(float radius = 0.5f, uint32_t segments = 32);
 
-        static void uploadMesh(VulkanContext& ctx, Mesh& mesh,
-                               const std::vector<Vertex>& vertices,
-                               const std::vector<uint32_t>& indices);
+        static void uploadBuffers(VulkanContext& ctx,
+                                  Buffer& vertexBuffer, Buffer& indexBuffer,
+                                  const std::vector<Vertex>& vertices,
+                                  const std::vector<uint32_t>& indices);
     };
 
 } // namespace vpbr

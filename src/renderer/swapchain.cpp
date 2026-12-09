@@ -1,6 +1,7 @@
 #include "renderer/swapchain.h"
 #include "renderer/vulkancontext.h"
 #include "utils/logger.h"
+#include "utils/scope_exit.h"
 #include "utils/vulkanutils.h"
 
 #include <algorithm>
@@ -10,7 +11,7 @@ namespace vpbr {
 
     void Swapchain::create(VulkanContext& ctx, uint32_t width, uint32_t height) {
         LOG_INFO("Creating swapchain %ux%u...", width, height);
-        createSwapchain(ctx, width, height);
+        createSwapchain(ctx, width, height, VK_NULL_HANDLE);
         createImageViews(ctx.device);
         createDepthResources(ctx);
     }
@@ -21,11 +22,19 @@ namespace vpbr {
 
     void Swapchain::recreate(VulkanContext& ctx, uint32_t width, uint32_t height) {
         LOG_INFO("Recreating swapchain %ux%u...", width, height);
-        cleanupSwapchain(ctx);
-        create(ctx, width, height);
+        VkSwapchainKHR oldSwapchain = swapchain;
+        swapchain = VK_NULL_HANDLE;
+        cleanupViewsAndDepth(ctx);
+        ScopeExit releaseOld([&] {
+            if(oldSwapchain != VK_NULL_HANDLE)
+                vkDestroySwapchainKHR(ctx.device, oldSwapchain, nullptr);
+        });
+        createSwapchain(ctx, width, height, oldSwapchain);
+        createImageViews(ctx.device);
+        createDepthResources(ctx);
     }
 
-    void Swapchain::cleanupSwapchain(VulkanContext& ctx) {
+    void Swapchain::cleanupViewsAndDepth(VulkanContext& ctx) {
         if(depthImageView != VK_NULL_HANDLE) {
             vkDestroyImageView(ctx.device, depthImageView, nullptr);
             depthImageView = VK_NULL_HANDLE;
@@ -42,13 +51,18 @@ namespace vpbr {
         }
         imageViews.clear();
         images.clear();
+    }
+
+    void Swapchain::cleanupSwapchain(VulkanContext& ctx) {
+        cleanupViewsAndDepth(ctx);
         if(swapchain != VK_NULL_HANDLE) {
             vkDestroySwapchainKHR(ctx.device, swapchain, nullptr);
             swapchain = VK_NULL_HANDLE;
         }
     }
 
-    void Swapchain::createSwapchain(VulkanContext& ctx, uint32_t width, uint32_t height) {
+    void Swapchain::createSwapchain(VulkanContext& ctx, uint32_t width, uint32_t height,
+                                    VkSwapchainKHR oldSwapchain) {
         VkSurfaceCapabilitiesKHR caps{};
         VK_CHECK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(
             ctx.physicalDevice, ctx.surface, &caps), "");
@@ -108,7 +122,7 @@ namespace vpbr {
         }
         ci.presentMode = mode;
         ci.clipped = VK_TRUE;
-        ci.oldSwapchain = VK_NULL_HANDLE;
+        ci.oldSwapchain = oldSwapchain;
 
         VK_CHECK(vkCreateSwapchainKHR(ctx.device, &ci, nullptr, &swapchain), "");
 

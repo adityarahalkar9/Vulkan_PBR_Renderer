@@ -15,6 +15,7 @@ namespace vpbr {
             width = std::exchange(other.width, 0);
             height = std::exchange(other.height, 0);
             mipLevels = std::exchange(other.mipLevels, 1);
+            arrayLayers = std::exchange(other.arrayLayers, 1);
             format = other.format;
             owner = std::exchange(other.owner, {});
             deviceOwner = std::exchange(other.deviceOwner, {});
@@ -23,22 +24,26 @@ namespace vpbr {
     }
 
     void Image::create(VmaAllocator allocator, uint32_t w, uint32_t h,
-                       VkFormat fmt, VkImageUsageFlags usage, uint32_t mips){
-        if(image || !w || !h || !mips) throw std::logic_error("Invalid image destination or dimensions");
+                       VkFormat fmt, VkImageUsageFlags usage, uint32_t mips,
+                       uint32_t layers, VkImageCreateFlags flags) {
+        if(image || !w || !h || !mips || !layers)
+            throw std::logic_error("Invalid image destination or dimensions");
         owner = allocator;
         width = w;
         height = h;
         format = fmt;
         mipLevels = mips;
+        arrayLayers = layers;
 
         VkImageCreateInfo info{};
         info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        info.flags = flags;
         info.imageType = VK_IMAGE_TYPE_2D;
         info.extent.width = w;
         info.extent.height = h;
         info.extent.depth = 1;
         info.mipLevels = mips;
-        info.arrayLayers = 1;
+        info.arrayLayers = layers;
         info.format = fmt;
         info.tiling = VK_IMAGE_TILING_OPTIMAL;
         info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -52,28 +57,38 @@ namespace vpbr {
         VK_CHECK(vmaCreateImage(allocator, &info, &allocInfo, &image, &allocation, nullptr), "Failed to create image");
     }
 
-    void Image::createView(VkDevice device, VkFormat fmt, VkImageAspectFlags aspect, uint32_t mips){
+    void Image::createView(VkDevice device, VkFormat fmt, VkImageAspectFlags aspect,
+                           uint32_t mips, VkImageViewType viewType, uint32_t layers) {
         format = fmt;
         mipLevels = mips;
 
         if(!image || view) throw std::logic_error("Invalid image view destination");
         deviceOwner = device;
+        view = createSubresourceView(device, fmt, aspect, viewType, 0, mips, 0, layers);
+    }
+
+    VkImageView Image::createSubresourceView(VkDevice device, VkFormat fmt,
+                                             VkImageAspectFlags aspect,
+                                             VkImageViewType viewType,
+                                             uint32_t baseMip, uint32_t levelCount,
+                                             uint32_t baseLayer, uint32_t layerCount) const {
         VkImageViewCreateInfo info{};
         info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
         info.image = image;
-        info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        info.viewType = viewType;
         info.format = fmt;
         info.subresourceRange.aspectMask = aspect;
-        info.subresourceRange.baseMipLevel = 0;
-        info.subresourceRange.levelCount = mips;
-        info.subresourceRange.baseArrayLayer = 0;
-        info.subresourceRange.layerCount = 1;
+        info.subresourceRange.baseMipLevel = baseMip;
+        info.subresourceRange.levelCount = levelCount;
+        info.subresourceRange.baseArrayLayer = baseLayer;
+        info.subresourceRange.layerCount = layerCount;
 
-        VK_CHECK(vkCreateImageView(device, &info, nullptr, &view),
-                 "Failed to create image view");
+        VkImageView out = VK_NULL_HANDLE;
+        VK_CHECK(vkCreateImageView(device, &info, nullptr, &out), "Failed to create image view");
+        return out;
     }
 
-    void Image::createSampler(VkDevice device, const Sampling& sampling){
+    void Image::createSampler(VkDevice device, const Sampling& sampling) {
         if(!image || sampler) throw std::logic_error("Invalid sampler destination");
         deviceOwner = device;
         VkSamplerCreateInfo info{};
@@ -82,8 +97,9 @@ namespace vpbr {
         info.minFilter = sampling.min;
         info.addressModeU = sampling.u;
         info.addressModeV = sampling.v;
-        info.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
-        info.anisotropyEnable = VK_FALSE;
+        info.addressModeW = sampling.w;
+        info.anisotropyEnable = sampling.maxAnisotropy > 1.0f ? VK_TRUE : VK_FALSE;
+        info.maxAnisotropy = sampling.maxAnisotropy;
         info.borderColor = VK_BORDER_COLOR_INT_OPAQUE_BLACK;
         info.unnormalizedCoordinates = VK_FALSE;
         info.compareEnable = VK_FALSE;
@@ -98,15 +114,15 @@ namespace vpbr {
     }
 
     void Image::destroy(VmaAllocator allocator, VkDevice device) noexcept {
-        if(sampler != VK_NULL_HANDLE){
+        if(sampler != VK_NULL_HANDLE) {
             vkDestroySampler(device, sampler, nullptr);
             sampler = VK_NULL_HANDLE;
         }
-        if(view != VK_NULL_HANDLE){
+        if(view != VK_NULL_HANDLE) {
             vkDestroyImageView(device, view, nullptr);
             view = VK_NULL_HANDLE;
         }
-        if(image != VK_NULL_HANDLE){
+        if(image != VK_NULL_HANDLE) {
             vmaDestroyImage(allocator, image, allocation);
             image = VK_NULL_HANDLE;
             allocation = VK_NULL_HANDLE;
@@ -116,64 +132,71 @@ namespace vpbr {
         width = 0;
         height = 0;
         mipLevels = 1;
+        arrayLayers = 1;
     }
 
     void Image::transitionLayout(VkCommandBuffer cmd, VkImage img,
                                  VkImageLayout oldLayout, VkImageLayout newLayout,
-                                 uint32_t mips){
-        VkImageMemoryBarrier barrier{};
-        barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+                                 uint32_t mips, uint32_t layers,
+                                 VkImageAspectFlags aspect,
+                                 uint32_t baseMip, uint32_t baseLayer) {
+        VkImageMemoryBarrier2 barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
         barrier.oldLayout = oldLayout;
         barrier.newLayout = newLayout;
         barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         barrier.image = img;
-        barrier.subresourceRange.baseMipLevel = 0;
-        barrier.subresourceRange.levelCount = mips;
-        barrier.subresourceRange.baseArrayLayer = 0;
-        barrier.subresourceRange.layerCount = 1;
+        barrier.subresourceRange = {aspect, baseMip, mips, baseLayer, layers};
 
-        if(newLayout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL) {
-            barrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
-        }
-        else {
-            barrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-        }
+        auto stageAccess = [](VkImageLayout layout, VkPipelineStageFlags2& stage, VkAccessFlags2& access) {
+            switch(layout) {
+                case VK_IMAGE_LAYOUT_UNDEFINED:
+                    stage = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+                    access = VK_ACCESS_2_NONE;
+                    break;
+                case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL:
+                    stage = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+                    access = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+                    break;
+                case VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL:
+                    stage = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+                    access = VK_ACCESS_2_TRANSFER_READ_BIT;
+                    break;
+                case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:
+                    stage = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+                    access = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT;
+                    break;
+                case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:
+                    stage = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+                    access = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+                    break;
+                case VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL:
+                case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
+                    stage = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                    access = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+                    break;
+                case VK_IMAGE_LAYOUT_GENERAL:
+                    stage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                    access = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+                    break;
+                case VK_IMAGE_LAYOUT_PRESENT_SRC_KHR:
+                    stage = VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT;
+                    access = VK_ACCESS_2_NONE;
+                    break;
+                default:
+                    stage = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+                    access = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+                    break;
+            }
+        };
 
-        VkPipelineStageFlags srcStage;
-        VkPipelineStageFlags dstStage;
+        stageAccess(oldLayout, barrier.srcStageMask, barrier.srcAccessMask);
+        stageAccess(newLayout, barrier.dstStageMask, barrier.dstAccessMask);
 
-        if(oldLayout == VK_IMAGE_LAYOUT_UNDEFINED &&
-           newLayout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) {
-            barrier.srcAccessMask = 0;
-            barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-            srcStage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
-            dstStage = VK_PIPELINE_STAGE_TRANSFER_BIT;
-        }
-        else if(oldLayout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL &&
-                newLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
-            barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-            barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-            srcStage = VK_PIPELINE_STAGE_TRANSFER_BIT;
-            dstStage = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
-        }
-        else if(oldLayout == VK_IMAGE_LAYOUT_UNDEFINED &&
-                newLayout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL) {
-            barrier.srcAccessMask = 0;
-            barrier.dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
-                VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-            srcStage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
-            dstStage = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT;
-        }
-        else {
-            barrier.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-            barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-            srcStage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-            dstStage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-        }
-
-        vkCmdPipelineBarrier(cmd, srcStage, dstStage, 0,
-                             0, nullptr, 0, nullptr, 1, &barrier);
+        VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        dep.imageMemoryBarrierCount = 1;
+        dep.pImageMemoryBarriers = &barrier;
+        vkCmdPipelineBarrier2(cmd, &dep);
     }
 
 } // namespace vpbr
