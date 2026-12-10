@@ -183,6 +183,30 @@ namespace vpbr {
             }
 
             ImGui::Separator();
+            if(ImGui::CollapsingHeader("Phase 3: Clustered Deferred & 4-CSM", ImGuiTreeNodeFlags_DefaultOpen)) {
+                ImGui::Text("LocalRead G-Buffer: 1-Pass (3x RGBA16F + D32F)");
+                ImGui::Text("Froxel Grid: 16x9x24 (3456) | Active Lights: %u", state.activeClusterLights);
+                if(state.pcssEnabled) {
+                    ImGui::Checkbox("PCSS Variable Soft Shadows", state.pcssEnabled);
+                }
+                if(state.csmLightSize) {
+                    ImGui::SliderFloat("PCSS Light Size", state.csmLightSize, 0.005f, 0.15f, "%.3f");
+                }
+                if(state.csmSplitLambda) {
+                    ImGui::SliderFloat("CSM Split Lambda", state.csmSplitLambda, 0.0f, 1.0f, "%.2f");
+                }
+                if(state.showCascades) {
+                    ImGui::Checkbox("Visualize Shadow Cascades", state.showCascades);
+                }
+                if(state.dynamicStressLights) {
+                    ImGui::SliderInt("Dynamic Point Lights", state.dynamicStressLights, 0, 128);
+                }
+                if(state.showClusterHeatmap) {
+                    ImGui::Checkbox("Cluster Light Heatmap", state.showClusterHeatmap);
+                }
+            }
+
+            ImGui::Separator();
             if(ImGui::CollapsingHeader("Camera (Blender Orbit)", ImGuiTreeNodeFlags_DefaultOpen)) {
                 bool orbit = scene.camera.orbitMode;
                 if(ImGui::Checkbox("Orbit Mode (Tab)", &orbit)) {

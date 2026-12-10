@@ -1,19 +1,20 @@
 #version 460
 
 layout(location = 0) in vec3 inPosition;
-layout(location = 2) in vec2 inUV;
+layout(location = 1) in vec3 inNormal;
+layout(location = 2) in vec2 inTexCoord;
+layout(location = 3) in vec4 inTangent;
 layout(location = 4) in vec4 inColor;
 
-layout(location = 0) out vec2 uv;
-layout(location = 1) out float alpha;
-layout(location = 2) flat out uint fragMaterialIndex;
-
-layout(set = 0, binding = 1) uniform FirstLight {
-    vec4 position;
-    vec4 direction;
-    vec4 color;
-    mat4 lightSpaceMatrix;
-} ubo;
+layout(set = 2, binding = 6) uniform CsmUBO {
+    mat4 cascadeViewProj[4];
+    vec4 cascadeSplits;
+    vec4 cascadeTexelSizes;
+    float lightSize;
+    float shadowBias;
+    int pcssEnabled;
+    int showCascades;
+} csm;
 
 struct GpuInstance {
     mat4 model;
@@ -35,17 +36,20 @@ layout(std430, set = 3, binding = 0) readonly buffer InstanceBuffer {
 
 layout(push_constant) uniform DrawPushConstants {
     int instanceOverride;
-    uint bucket;
+    uint bucket; // cascade index [0..3]
     uint _pad0;
     uint _pad1;
 } push;
 
-void main() {
-    uint instIdx = uint(max(push.instanceOverride, 0));
-    GpuInstance inst = instances[instIdx];
+layout(location = 0) out vec2 uv;
+layout(location = 1) out float alpha;
+layout(location = 2) flat out uint fragMaterialIndex;
 
-    uv = inUV;
+void main() {
+    GpuInstance inst = instances[uint(push.instanceOverride)];
+    uint cascadeIdx = min(push.bucket, 3u);
+    gl_Position = csm.cascadeViewProj[cascadeIdx] * inst.model * vec4(inPosition, 1.0);
+    uv = inTexCoord;
     alpha = inColor.a;
     fragMaterialIndex = inst.materialIndex;
-    gl_Position = ubo.lightSpaceMatrix * inst.model * vec4(inPosition, 1.0);
 }

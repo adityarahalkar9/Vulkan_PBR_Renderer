@@ -27,6 +27,8 @@ namespace vpbr {
         Undefined,
         ColorAttachmentWrite,
         DepthAttachmentWrite,
+        LocalReadAttachment,
+        DepthLocalReadAttachment,
         FragmentShaderRead,
         DepthShaderRead,
         ComputeShaderRead,

@@ -6,6 +6,8 @@
 #include <vector>
 #include "core/options.h"
 #include "renderer/bindless.h"
+#include "renderer/clustered_lighting.h"
+#include "renderer/csm.h"
 #include "renderer/debug_ui.h"
 #include "renderer/environment.h"
 #include "renderer/gpu_scene.h"
@@ -42,15 +44,17 @@ namespace vpbr {
     private:
         void createDescriptorSetLayouts(VulkanContext& ctx);
         void createDefaultTextures(VulkanContext& ctx);
-        void createShadowResources(VulkanContext& ctx);
-        void createHdrResources(VulkanContext& ctx, VkExtent2D extent);
+        void createHdrAndGBufferResources(VulkanContext& ctx, VkExtent2D extent);
+        void destroyHdrAndGBufferResources(VulkanContext& ctx);
         void createPipelines(VulkanContext& ctx, Swapchain& swapchain);
         void createShadowPipelines(VulkanContext& ctx);
         void createPostPipeline(VulkanContext& ctx, Swapchain& swapchain);
         void createUniformBuffers(VulkanContext& ctx, size_t imageCount);
         void createDescriptorPool(VulkanContext& ctx, size_t frameCount);
         void createGlobalDescriptorSets(VulkanContext& ctx, size_t imageCount);
-        void createLightingDescriptorSet(VulkanContext& ctx);
+        void createLightingDescriptorSets(VulkanContext& ctx, size_t frameCount);
+        void createGBufferDescriptorSet(VulkanContext& ctx, Swapchain& swapchain);
+        void updateGBufferDescriptorSet(VulkanContext& ctx, Swapchain& swapchain);
         void createCommandBuffers(VulkanContext& ctx);
         void createSyncObjects(VulkanContext& ctx);
         void createPresentSemaphores(VulkanContext& ctx, size_t count);
@@ -64,14 +68,17 @@ namespace vpbr {
         // Descriptor layouts
         VkDescriptorSetLayout globalSetLayout = VK_NULL_HANDLE;
         VkDescriptorSetLayout lightingSetLayout = VK_NULL_HANDLE;
+        VkDescriptorSetLayout gbufferSetLayout = VK_NULL_HANDLE;
         VkDescriptorSetLayout postSetLayout = VK_NULL_HANDLE; // Push descriptor layout (Vulkan 1.4)
 
         // Pipelines
         VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
+        VkPipelineLayout deferredPipelineLayout = VK_NULL_HANDLE;
         VkPipelineLayout shadowPipelineLayout = VK_NULL_HANDLE;
         VkPipelineLayout postPipelineLayout = VK_NULL_HANDLE;
-        VkPipeline graphicsPipeline = VK_NULL_HANDLE;
-        VkPipeline graphicsMaskPipeline = VK_NULL_HANDLE;
+        VkPipeline gbufferPipeline = VK_NULL_HANDLE;
+        VkPipeline gbufferMaskPipeline = VK_NULL_HANDLE;
+        VkPipeline deferredLightingPipeline = VK_NULL_HANDLE;
         VkPipeline graphicsBlendPipeline = VK_NULL_HANDLE;
         VkPipeline skyboxPipeline = VK_NULL_HANDLE;
         VkPipeline shadowPipeline = VK_NULL_HANDLE;
@@ -81,7 +88,8 @@ namespace vpbr {
         // Descriptors
         VkDescriptorPool descriptorPool = VK_NULL_HANDLE;
         std::vector<VkDescriptorSet> globalDescriptorSets;
-        VkDescriptorSet lightingDescriptorSet = VK_NULL_HANDLE;
+        std::vector<VkDescriptorSet> lightingDescriptorSets;
+        VkDescriptorSet gbufferDescriptorSet = VK_NULL_HANDLE;
 
         // Phase 2: Bindless heap, GPU-driven scene & Hi-Z pyramid
         BindlessHeap bindlessHeap;
@@ -91,13 +99,24 @@ namespace vpbr {
         bool gpuFrustumCull = true;
         bool gpuHiZCull = true;
 
+        // Phase 3: 4-Cascade CSM/PCSS & Clustered Deferred (dynamicRenderingLocalRead)
+        CascadeShadowMap csm;
+        ClusteredLighting clusteredLighting;
+        Image gbAlbedoAO;
+        Image gbNormalRough;
+        Image gbMetalEmissive;
+        static constexpr VkFormat GBUFFER_FORMAT = VK_FORMAT_R16G16B16A16_SFLOAT;
+        bool pcssEnabled = true;
+        bool showCascades = false;
+        float csmLightSize = 0.035f;
+        float csmSplitLambda = 0.75f;
+        int dynamicStressLights = 0;
+        bool showClusterHeatmap = false;
+        float elapsedTime = 0.0f;
+
         // Offscreen HDR color buffer
         Image hdrImage;
         static constexpr VkFormat HDR_FORMAT = VK_FORMAT_R16G16B16A16_SFLOAT;
-
-        // Shadow map
-        Image shadowMapImage;
-        VkSampler shadowSampler = VK_NULL_HANDLE;
         VkFormat shadowFormat = VK_FORMAT_D32_SFLOAT;
 
         // Uniform buffers

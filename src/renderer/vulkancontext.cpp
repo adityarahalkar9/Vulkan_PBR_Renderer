@@ -357,6 +357,9 @@ namespace vpbr {
         if(supported2.features.drawIndirectFirstInstance) {
             features.drawIndirectFirstInstance = VK_TRUE;
         }
+        if(supported2.features.independentBlend) {
+            features.independentBlend = VK_TRUE;
+        }
         bindlessEnabled = supported12.descriptorIndexing &&
             supported12.descriptorBindingPartiallyBound &&
             supported12.descriptorBindingSampledImageUpdateAfterBind &&

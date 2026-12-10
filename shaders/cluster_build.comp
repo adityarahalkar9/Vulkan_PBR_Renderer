@@ -1,0 +1,67 @@
+#version 460
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+struct ClusterAABB {
+    vec4 minPoint;
+    vec4 maxPoint;
+};
+
+layout(set = 0, binding = 0) uniform ClusterUBO {
+    mat4 invProj;
+    mat4 view;
+    uvec4 gridDims;
+    vec4 screenAndPlanes; // xy = width/height, z = near, w = far
+    uint lightCount;
+    uint showHeatmap;
+    uint maxLightsPerCluster;
+    uint _pad;
+} cluster;
+
+layout(std430, set = 0, binding = 1) writeonly buffer ClusterAABBBuffer {
+    ClusterAABB aabbs[];
+};
+
+vec3 screenToView(vec2 screenPos) {
+    vec2 uv = screenPos / cluster.screenAndPlanes.xy;
+    vec2 ndc = uv * 2.0 - 1.0;
+    vec4 clip = vec4(ndc, 0.0, 1.0); // z = 0 is near plane in Vulkan [0,1]
+    vec4 viewPos = cluster.invProj * clip;
+    return viewPos.xyz / viewPos.w;
+}
+
+vec3 lineIntersectZPlane(vec3 point, float zDist) {
+    vec3 dir = point;
+    float t = zDist / dir.z;
+    return dir * t;
+}
+
+void main() {
+    uvec3 id = gl_GlobalInvocationID;
+    if (id.x >= cluster.gridDims.x || id.y >= cluster.gridDims.y || id.z >= cluster.gridDims.z) return;
+
+    uint tileIdx = id.x + id.y * cluster.gridDims.x + id.z * cluster.gridDims.x * cluster.gridDims.y;
+
+    vec2 tileSize = cluster.screenAndPlanes.xy / vec2(cluster.gridDims.xy);
+    vec2 minScreen = vec2(id.xy) * tileSize;
+    vec2 maxScreen = min(vec2(id.xy + uvec2(1u)) * tileSize, cluster.screenAndPlanes.xy);
+
+    vec3 minView = screenToView(minScreen);
+    vec3 maxView = screenToView(maxScreen);
+
+    float zNear = cluster.screenAndPlanes.z;
+    float zFar = cluster.screenAndPlanes.w;
+    float sliceNear = -zNear * pow(zFar / zNear, float(id.z) / float(cluster.gridDims.z));
+    float sliceFar  = -zNear * pow(zFar / zNear, float(id.z + 1u) / float(cluster.gridDims.z));
+
+    vec3 p0 = lineIntersectZPlane(minView, sliceNear);
+    vec3 p1 = lineIntersectZPlane(minView, sliceFar);
+    vec3 p2 = lineIntersectZPlane(maxView, sliceNear);
+    vec3 p3 = lineIntersectZPlane(maxView, sliceFar);
+
+    vec3 minPt = min(min(p0, p1), min(p2, p3));
+    vec3 maxPt = max(max(p0, p1), max(p2, p3));
+
+    aabbs[tileIdx].minPoint = vec4(minPt, 0.0);
+    aabbs[tileIdx].maxPoint = vec4(maxPt, 0.0);
+}

@@ -20,6 +20,8 @@ add_executable(VulkanPBR
     src/memory/image.cpp
     src/renderer/bindless.cpp
     src/renderer/capture.cpp
+    src/renderer/clustered_lighting.cpp
+    src/renderer/csm.cpp
     src/renderer/debug_ui.cpp
     src/renderer/environment.cpp
     src/renderer/gpu_scene.cpp
@@ -46,10 +48,13 @@ set(runtime_dir "${CMAKE_BINARY_DIR}/bin/$<CONFIG>")
 set_target_properties(VulkanPBR PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${runtime_dir}")
 foreach(shader IN ITEMS
     pbr.vert pbr.frag
+    gbuffer.vert gbuffer.frag
+    deferred_lighting.vert deferred_lighting.frag
     shadow.vert shadow.frag
     skybox.vert skybox.frag
     post.vert post.frag
     hiz_reduce.comp cull_instances.comp
+    cluster_build.comp cluster_cull.comp
     ibl_equirect_to_cube.comp ibl_irradiance.comp ibl_prefilter.comp ibl_brdf.comp)
     set(source "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${shader}")
     set(output "${runtime_dir}/shaders/${shader}.spv")

@@ -18,6 +18,15 @@ namespace vpbr {
         bool* shadowsEnabled = nullptr;
         bool* gpuFrustumCull = nullptr;
         bool* gpuHiZCull = nullptr;
+        // Phase 3: CSM/PCSS & Clustered Deferred controls
+        bool* pcssEnabled = nullptr;
+        bool* showCascades = nullptr;
+        float* csmLightSize = nullptr;
+        float* csmSplitLambda = nullptr;
+        int* dynamicStressLights = nullptr;
+        bool* showClusterHeatmap = nullptr;
+        uint32_t activeClusterLights = 0;
+
         unsigned visibleMeshes = 0;
         unsigned totalMeshes = 0;
         uint32_t gpuOpaqueDrawn = 0;

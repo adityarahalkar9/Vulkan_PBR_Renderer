@@ -1,6 +1,8 @@
 #version 460
 #extension GL_EXT_nonuniform_qualifier : require
 
+layout(constant_id = 0) const uint ALPHA_MASK = 0u;
+
 layout(location = 0) in vec3 fragWorldPos;
 layout(location = 1) in vec3 fragNormal;
 layout(location = 2) in vec2 fragTexCoord;
@@ -37,11 +39,20 @@ layout(set = 0, binding = 1) uniform LightsUBO {
 // Set 1: Global bindless texture array
 layout(set = 1, binding = 0) uniform sampler2D bindlessTextures[];
 
-// Set 2: Lighting & IBL
-layout(set = 2, binding = 0) uniform sampler2DShadow shadowMap;
+// Set 2: 4-Cascade CSM & IBL
+layout(set = 2, binding = 0) uniform sampler2DArrayShadow shadowMapCompare;
 layout(set = 2, binding = 1) uniform samplerCube irradianceMap;
 layout(set = 2, binding = 2) uniform samplerCube reflectionMap;
 layout(set = 2, binding = 3) uniform sampler2D brdfTable;
+layout(set = 2, binding = 6) uniform CsmUBO {
+    mat4 cascadeViewProj[4];
+    vec4 cascadeSplits;
+    vec4 cascadeTexelSizes;
+    float lightSize;
+    float shadowBias;
+    int pcssEnabled;
+    int showCascades;
+} csm;
 
 // Set 3: GPU-resident materials
 struct GpuMaterial {
@@ -64,8 +75,6 @@ struct GpuMaterial {
 layout(std430, set = 3, binding = 1) readonly buffer MaterialBuffer {
     GpuMaterial materials[];
 };
-
-layout(constant_id = 0) const uint ALPHA_MASK = 0u;
 
 layout(location = 0) out vec4 outColor;
 
@@ -96,8 +105,16 @@ vec3 fresnelSchlick(float cosTheta, vec3 F0) {
     return F0 + (1.0 - F0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
 }
 
-float shadowCalculation(vec4 fragPosLightSpace, vec3 N, vec3 L) {
-    vec3 projCoords = fragPosLightSpace.xyz / fragPosLightSpace.w;
+float shadowCalculation(vec3 worldPos, vec3 N, vec3 L) {
+    vec3 viewPos = (camera.view * vec4(worldPos, 1.0)).xyz;
+    float viewDepth = max(-viewPos.z, 0.01);
+    int c = 3;
+    if (viewDepth <= csm.cascadeSplits.x) c = 0;
+    else if (viewDepth <= csm.cascadeSplits.y) c = 1;
+    else if (viewDepth <= csm.cascadeSplits.z) c = 2;
+
+    vec4 lightClip = csm.cascadeViewProj[c] * vec4(worldPos, 1.0);
+    vec3 projCoords = lightClip.xyz / lightClip.w;
     projCoords.xy = projCoords.xy * 0.5 + 0.5;
 
     if (projCoords.z > 1.0 || projCoords.z < 0.0 ||
@@ -106,13 +123,13 @@ float shadowCalculation(vec4 fragPosLightSpace, vec3 N, vec3 L) {
         return 0.0;
     }
 
-    float bias = max(0.004 * (1.0 - dot(N, L)), 0.0004);
+    float bias = max(csm.shadowBias * (1.0 - max(dot(N, L), 0.0)), csm.shadowBias * 0.25);
     float compareDepth = clamp(projCoords.z - bias, 0.0, 1.0);
-    vec2 texelSize = 1.0 / vec2(textureSize(shadowMap, 0));
+    vec2 texelSize = 1.0 / vec2(textureSize(shadowMapCompare, 0).xy);
     float visibility = 0.0;
     for (int x = -1; x <= 1; ++x) {
         for (int y = -1; y <= 1; ++y) {
-            visibility += texture(shadowMap, vec3(projCoords.xy + vec2(x, y) * texelSize, compareDepth));
+            visibility += texture(shadowMapCompare, vec4(projCoords.xy + vec2(x, y) * texelSize, float(c), compareDepth));
         }
     }
     return 1.0 - (visibility / 9.0);
@@ -162,71 +179,57 @@ void main() {
     vec3 F0 = mix(vec3(0.04), albedo, metallic);
 
     vec3 Lo = vec3(0.0);
-
     int count = clamp(lightsUBO.numLights, 0, 4);
     for (int i = 0; i < count; ++i) {
         vec3 L;
         vec3 radiance;
-
         if (lightsUBO.lights[i].position.w == 0.0) {
             L = normalize(-lightsUBO.lights[i].direction.xyz);
             radiance = lightsUBO.lights[i].color.rgb * lightsUBO.lights[i].color.a;
         } else {
             vec3 lightToPos = lightsUBO.lights[i].position.xyz - fragWorldPos;
-            float distance = length(lightToPos);
-            L = normalize(lightToPos);
-            float attenuation = 1.0 / max(distance * distance, 0.0001);
+            float dist = length(lightToPos);
+            L = lightToPos / max(dist, 0.0001);
+            float attenuation = 1.0 / (dist * dist + 1.0);
             radiance = lightsUBO.lights[i].color.rgb * lightsUBO.lights[i].color.a * attenuation;
         }
 
         vec3 H = normalize(V + L);
+        float NDF = DistributionGGX(N, H, roughness);
+        float G = GeometrySmith(N, V, L, roughness);
+        vec3 F = fresnelSchlick(max(dot(H, V), 0.0), F0);
+
+        vec3 numerator = NDF * G * F;
+        float denominator = 4.0 * max(dot(N, V), 0.0) * max(dot(N, L), 0.0) + 0.0001;
+        vec3 specular = numerator / denominator;
+        vec3 kD = (vec3(1.0) - F) * (1.0 - metallic);
         float NdotL = max(dot(N, L), 0.0);
-        float NdotV = max(dot(N, V), 0.0);
 
-        if (NdotL > 0.0) {
-            float NDF = DistributionGGX(N, H, roughness);
-            float G = GeometrySmith(N, V, L, roughness);
-            vec3 F = fresnelSchlick(max(dot(H, V), 0.0), F0);
-
-            vec3 specular = (NDF * G * F) / (4.0 * NdotV * NdotL + 0.0001);
-            vec3 kD = (vec3(1.0) - F) * (1.0 - metallic);
-
-            float shadow = 0.0;
-            if (i == 0 && camera.shadowsEnabled != 0 && lightsUBO.lights[i].position.w == 0.0) {
-                shadow = shadowCalculation(fragLightSpacePos, N, L);
-            }
-
-            Lo += (1.0 - shadow) * (kD * albedo / PI + specular) * radiance * NdotL;
-        }
+        float shadow = (i == 0 && lightsUBO.lights[i].position.w == 0.0 && camera.shadowsEnabled != 0)
+            ? shadowCalculation(fragWorldPos, N, L)
+            : 0.0;
+        Lo += (kD * albedo / PI + specular) * radiance * NdotL * (1.0 - shadow);
     }
 
-    float nv = max(dot(N, V), 0.0);
-    vec2 brdf = texture(brdfTable, vec2(nv, roughness)).rg;
-    vec3 FssEss = F0 * brdf.x + brdf.y;
-    float Ess = brdf.x + brdf.y;
-    float Ems = 1.0 - Ess;
-    vec3 Favg = F0 + (1.0 - F0) / 21.0;
-    vec3 Fms = FssEss * Favg / max(vec3(1.0) - Ems * Favg, vec3(0.0001));
-    vec3 kD_ibl = (1.0 - FssEss - Fms * Ems) * (1.0 - metallic);
+    vec3 F_ibl = F0 + (max(vec3(1.0 - roughness), F0) - F0) * pow(clamp(1.0 - max(dot(N, V), 0.0), 0.0, 1.0), 5.0);
+    vec3 kD_ibl = (vec3(1.0) - F_ibl) * (1.0 - metallic);
+    vec3 irradiance = texture(irradianceMap, N).rgb;
+    vec3 diffuseIBL = irradiance * albedo;
+    float maxLod = float(max(textureQueryLevels(reflectionMap) - 1, 0));
+    vec3 prefiltered = textureLod(reflectionMap, reflect(-V, N), roughness * maxLod).rgb;
+    vec2 brdf = texture(brdfTable, vec2(max(dot(N, V), 0.0), roughness)).rg;
+    vec3 ambient = (kD_ibl * diffuseIBL + prefiltered * (F_ibl * brdf.x + brdf.y)) * ao;
 
-    vec3 diffuse = texture(irradianceMap, N).rgb * albedo;
-    float lod = roughness * float(textureQueryLevels(reflectionMap) - 1);
-    vec3 reflected = textureLod(reflectionMap, reflect(-V, N), lod).rgb;
-
-    float specAO = clamp(pow(nv + ao, exp2(-16.0 * roughness - 1.0)) - 1.0 + ao, 0.0, 1.0);
-    vec3 ambient = kD_ibl * diffuse * ao + reflected * (FssEss + Fms * Ems) * specAO;
     vec3 color = ambient + Lo + emissive;
-
-    switch (camera.debugView) {
-        case 1: color = albedo; break;
-        case 2: color = N * 0.5 + 0.5; break;
-        case 3: color = vec3(metallic); break;
-        case 4: color = vec3(roughness); break;
-        case 5: color = vec3(ao); break;
-        case 6: color = vec3(1.0);
-                if (camera.shadowsEnabled != 0 && count > 0)
-                    color -= vec3(shadowCalculation(fragLightSpacePos, N, normalize(-lightsUBO.lights[0].direction.xyz)));
-                break;
+    if (camera.debugView == 1) color = albedo;
+    else if (camera.debugView == 2) color = N * 0.5 + 0.5;
+    else if (camera.debugView == 3) color = vec3(metallic);
+    else if (camera.debugView == 4) color = vec3(roughness);
+    else if (camera.debugView == 5) color = vec3(ao);
+    else if (camera.debugView == 6) {
+        vec3 L0 = normalize(-lightsUBO.lights[0].direction.xyz);
+        float s0 = camera.shadowsEnabled != 0 ? shadowCalculation(fragWorldPos, N, L0) : 0.0;
+        color = vec3(1.0 - s0);
     }
 
     outColor = vec4(color, baseColor.a);

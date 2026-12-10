@@ -1,0 +1,84 @@
+#version 460
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct ClusterAABB {
+    vec4 minPoint;
+    vec4 maxPoint;
+};
+
+struct ClusterLight {
+    vec4 positionRadius;
+    vec4 colorIntensity;
+};
+
+layout(set = 0, binding = 0) uniform ClusterUBO {
+    mat4 invProj;
+    mat4 view;
+    uvec4 gridDims;
+    vec4 screenAndPlanes;
+    uint lightCount;
+    uint showHeatmap;
+    uint maxLightsPerCluster;
+    uint _pad;
+} cluster;
+
+layout(std430, set = 0, binding = 1) readonly buffer ClusterAABBBuffer {
+    ClusterAABB aabbs[];
+};
+
+layout(std430, set = 0, binding = 2) readonly buffer ClusterLightBuffer {
+    ClusterLight lights[];
+};
+
+layout(std430, set = 0, binding = 3) writeonly buffer LightGridBuffer {
+    uvec2 lightGrid[];
+};
+
+layout(std430, set = 0, binding = 4) writeonly buffer LightIndexBuffer {
+    uint lightIndices[];
+};
+
+layout(std430, set = 0, binding = 5) buffer AtomicCounterBuffer {
+    uint globalIndexCount;
+};
+
+bool sphereIntersectsAABB(vec3 center, float radius, vec3 aabbMin, vec3 aabbMax) {
+    vec3 closest = clamp(center, aabbMin, aabbMax);
+    vec3 delta = closest - center;
+    return dot(delta, delta) <= (radius * radius);
+}
+
+void main() {
+    uint clusterIdx = gl_GlobalInvocationID.x;
+    if (clusterIdx >= cluster.gridDims.w) return;
+
+    vec3 aabbMin = aabbs[clusterIdx].minPoint.xyz;
+    vec3 aabbMax = aabbs[clusterIdx].maxPoint.xyz;
+
+    uint localIndices[64];
+    uint count = 0u;
+    uint cap = min(cluster.maxLightsPerCluster, 64u);
+
+    for (uint i = 0u; i < cluster.lightCount && count < cap; ++i) {
+        vec4 pr = lights[i].positionRadius;
+        vec3 viewCenter = (cluster.view * vec4(pr.xyz, 1.0)).xyz;
+        if (sphereIntersectsAABB(viewCenter, pr.w, aabbMin, aabbMax)) {
+            localIndices[count++] = i;
+        }
+    }
+
+    uint offset = 0u;
+    if (count > 0u) {
+        offset = atomicAdd(globalIndexCount, count);
+        uint maxTotal = cluster.gridDims.w * cap;
+        if (offset + count > maxTotal) {
+            count = (offset < maxTotal) ? (maxTotal - offset) : 0u;
+        }
+        for (uint i = 0u; i < count; ++i) {
+            lightIndices[offset + i] = localIndices[i];
+        }
+    }
+
+    lightGrid[clusterIdx] = uvec2(offset, count);
+}

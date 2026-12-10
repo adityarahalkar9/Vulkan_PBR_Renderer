@@ -1,5 +1,7 @@
 #include "renderer/render_graph.h"
 #include "renderer/gpu_scene.h"
+#include "renderer/csm.h"
+#include "renderer/clustered_lighting.h"
 #include "renderer/hiz.h"
 #include "core/options.h"
 #include "scene/visibility.h"
@@ -150,6 +152,42 @@ int main() {
             const glm::vec4 bs = computeWorldBoundingSphere(unitBox, scaled);
             check(glm::length(glm::vec3(bs) - glm::vec3(2, 3, 4)) < 1e-4f, "bounding sphere center");
             check(std::abs(bs.w - 2.0f * std::sqrt(3.0f)) < 1e-3f, "bounding sphere radius");
+        }
+
+        // Phase 3: 4-Cascade CSM practical split scheme & LocalRead RenderGraph checks
+        {
+            static_assert(sizeof(CsmUBO) == 304);
+            static_assert(sizeof(ClusterLight) == 32);
+            static_assert(sizeof(ClusterAABB) == 32);
+            static_assert(sizeof(ClusterUBO) == 176);
+
+            const auto splits = computeCascadeSplits(0.1f, 45.0f, 0.75f);
+            check(splits[0] > 0.1f, "csm split 0 > near");
+            check(splits[1] > splits[0], "csm split 1 > split 0");
+            check(splits[2] > splits[1], "csm split 2 > split 1");
+            check(splits[3] > splits[2], "csm split 3 > split 2");
+            check(std::abs(splits[3] - 45.0f) < 1e-3f, "csm split 3 == maxDist");
+
+            RenderGraph rg;
+            const auto gb = rg.importImage(RGImageImport{
+                .name = "GBuf", .image = reinterpret_cast<VkImage>(0x100),
+                .aspect = VK_IMAGE_ASPECT_COLOR_BIT, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED
+            });
+            const auto depth = rg.importImage(RGImageImport{
+                .name = "Depth", .image = reinterpret_cast<VkImage>(0x200),
+                .aspect = VK_IMAGE_ASPECT_DEPTH_BIT, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED
+            });
+            rg.addPass("MainHDR", [&](RGPassBuilder& b) {
+                b.write(gb, RGImageUsage::LocalReadAttachment);
+                b.write(depth, RGImageUsage::DepthLocalReadAttachment);
+            }, {});
+            rg.addPass("HiZ", [&](RGPassBuilder& b) {
+                b.read(depth, RGImageUsage::ComputeShaderRead);
+            }, {});
+            rg.compile();
+            check(rg.passCount() == 2, "local-read graph pass count");
+            check(rg.passImageBarrierCount(0) == 2, "local-read graph initial barriers");
+            check(rg.passImageBarrierCount(1) == 1, "local-read depth->hiz barrier");
         }
     }
     catch(const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
