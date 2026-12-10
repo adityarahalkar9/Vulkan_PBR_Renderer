@@ -1,0 +1,45 @@
+#version 460
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D srcDepth;
+layout(set = 0, binding = 1, r32f) writeonly uniform image2D dstDepth;
+
+layout(push_constant) uniform PushConstants {
+    ivec2 srcSize;
+    ivec2 dstSize;
+} pc;
+
+void main() {
+    ivec2 dstCoord = ivec2(gl_GlobalInvocationID.xy);
+    if (dstCoord.x >= pc.dstSize.x || dstCoord.y >= pc.dstSize.y) return;
+
+    ivec2 base = dstCoord * 2;
+    ivec2 maxSrc = pc.srcSize - ivec2(1);
+
+    float d00 = texelFetch(srcDepth, clamp(base + ivec2(0, 0), ivec2(0), maxSrc), 0).r;
+    float d10 = texelFetch(srcDepth, clamp(base + ivec2(1, 0), ivec2(0), maxSrc), 0).r;
+    float d01 = texelFetch(srcDepth, clamp(base + ivec2(0, 1), ivec2(0), maxSrc), 0).r;
+    float d11 = texelFetch(srcDepth, clamp(base + ivec2(1, 1), ivec2(0), maxSrc), 0).r;
+    float maxD = max(max(d00, d10), max(d01, d11));
+
+    // Conservative 3x3 reduction when source dimensions are odd (prevents false Hi-Z culling)
+    bool oddX = (pc.srcSize.x & 1) != 0 && pc.srcSize.x > 1;
+    bool oddY = (pc.srcSize.y & 1) != 0 && pc.srcSize.y > 1;
+    if (oddX) {
+        float d20 = texelFetch(srcDepth, clamp(base + ivec2(2, 0), ivec2(0), maxSrc), 0).r;
+        float d21 = texelFetch(srcDepth, clamp(base + ivec2(2, 1), ivec2(0), maxSrc), 0).r;
+        maxD = max(maxD, max(d20, d21));
+    }
+    if (oddY) {
+        float d02 = texelFetch(srcDepth, clamp(base + ivec2(0, 2), ivec2(0), maxSrc), 0).r;
+        float d12 = texelFetch(srcDepth, clamp(base + ivec2(1, 2), ivec2(0), maxSrc), 0).r;
+        maxD = max(maxD, max(d02, d12));
+    }
+    if (oddX && oddY) {
+        float d22 = texelFetch(srcDepth, clamp(base + ivec2(2, 2), ivec2(0), maxSrc), 0).r;
+        maxD = max(maxD, d22);
+    }
+
+    imageStore(dstDepth, dstCoord, vec4(maxD, 0.0, 0.0, 0.0));
+}

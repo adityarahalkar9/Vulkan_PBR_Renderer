@@ -1,4 +1,5 @@
 #version 460
+#extension GL_EXT_nonuniform_qualifier : require
 
 layout(location = 0) in vec3 fragWorldPos;
 layout(location = 1) in vec3 fragNormal;
@@ -6,6 +7,7 @@ layout(location = 2) in vec2 fragTexCoord;
 layout(location = 3) in vec4 fragTangent;
 layout(location = 4) in vec4 fragLightSpacePos;
 layout(location = 5) in vec4 vertexColor;
+layout(location = 6) flat in uint fragMaterialIndex;
 
 layout(set = 0, binding = 0) uniform CameraUBO {
     mat4 view;
@@ -32,27 +34,38 @@ layout(set = 0, binding = 1) uniform LightsUBO {
     int numLights;
 } lightsUBO;
 
-layout(set = 1, binding = 0) uniform sampler2D baseColorMap;
-layout(set = 1, binding = 1) uniform sampler2D metallicRoughnessMap;
-layout(set = 1, binding = 2) uniform sampler2D normalMap;
-layout(set = 1, binding = 3) uniform sampler2D occlusionMap;
-layout(set = 1, binding = 4) uniform sampler2D emissiveMap;
+// Set 1: Global bindless texture array
+layout(set = 1, binding = 0) uniform sampler2D bindlessTextures[];
 
-layout(set = 1, binding = 5) uniform MaterialUBO {
-    vec4 baseColorFactor;
-    float metallicFactor;
-    float roughnessFactor;
-    float normalScale;
-    float occlusionStrength;
-    vec4 emissiveFactor;
-    float alphaCutoff;
-    int doubleSided;
-} material;
-
+// Set 2: Lighting & IBL
 layout(set = 2, binding = 0) uniform sampler2DShadow shadowMap;
 layout(set = 2, binding = 1) uniform samplerCube irradianceMap;
 layout(set = 2, binding = 2) uniform samplerCube reflectionMap;
 layout(set = 2, binding = 3) uniform sampler2D brdfTable;
+
+// Set 3: GPU-resident materials
+struct GpuMaterial {
+    vec4 baseColorFactor;
+    vec4 emissiveFactor;
+    float metallicFactor;
+    float roughnessFactor;
+    float normalScale;
+    float occlusionStrength;
+    float alphaCutoff;
+    int doubleSided;
+    uint baseColorTex;
+    uint metallicRoughnessTex;
+    uint normalTex;
+    uint occlusionTex;
+    uint emissiveTex;
+    uint _pad;
+};
+
+layout(std430, set = 3, binding = 1) readonly buffer MaterialBuffer {
+    GpuMaterial materials[];
+};
+
+layout(constant_id = 0) const uint ALPHA_MASK = 0u;
 
 layout(location = 0) out vec4 outColor;
 
@@ -106,20 +119,22 @@ float shadowCalculation(vec4 fragPosLightSpace, vec3 N, vec3 L) {
 }
 
 void main() {
-    vec4 baseColor = texture(baseColorMap, fragTexCoord) * material.baseColorFactor * vertexColor;
-#ifdef ALPHA_MASK
-    if (baseColor.a < material.alphaCutoff) discard;
-#endif
+    GpuMaterial material = materials[fragMaterialIndex];
+
+    vec4 baseColor = texture(bindlessTextures[nonuniformEXT(material.baseColorTex)], fragTexCoord) *
+                     material.baseColorFactor * vertexColor;
+    if (ALPHA_MASK != 0u && baseColor.a < material.alphaCutoff) discard;
     vec3 albedo = baseColor.rgb;
 
-    vec4 mrSample = texture(metallicRoughnessMap, fragTexCoord);
+    vec4 mrSample = texture(bindlessTextures[nonuniformEXT(material.metallicRoughnessTex)], fragTexCoord);
     float metallic = clamp(mrSample.b * material.metallicFactor, 0.0, 1.0);
     float roughness = clamp(mrSample.g * material.roughnessFactor, 0.04, 1.0);
 
-    float rawAo = texture(occlusionMap, fragTexCoord).r;
+    float rawAo = texture(bindlessTextures[nonuniformEXT(material.occlusionTex)], fragTexCoord).r;
     float ao = mix(1.0, rawAo, material.occlusionStrength);
 
-    vec3 emissive = texture(emissiveMap, fragTexCoord).rgb * material.emissiveFactor.rgb;
+    vec3 emissive = texture(bindlessTextures[nonuniformEXT(material.emissiveTex)], fragTexCoord).rgb *
+                    material.emissiveFactor.rgb;
 
     vec3 N = normalize(fragNormal);
     if (!gl_FrontFacing) N = -N;
@@ -139,7 +154,7 @@ void main() {
     vec3 B = cross(N, T) * handedness;
     mat3 TBN = mat3(T, B, N);
 
-    vec3 normalSample = texture(normalMap, fragTexCoord).rgb * 2.0 - 1.0;
+    vec3 normalSample = texture(bindlessTextures[nonuniformEXT(material.normalTex)], fragTexCoord).rgb * 2.0 - 1.0;
     normalSample.xy *= material.normalScale;
     N = normalize(TBN * normalSample);
 

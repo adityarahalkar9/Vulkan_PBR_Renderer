@@ -198,10 +198,16 @@ namespace vpbr {
             VkPhysicalDeviceVulkan14Features feat14{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES};
             VkPhysicalDeviceVulkan13Features feat13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
             feat13.pNext = &feat14;
+            VkPhysicalDeviceVulkan12Features feat12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+            feat12.pNext = &feat13;
             VkPhysicalDeviceFeatures2 feat2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
-            feat2.pNext = &feat13;
+            feat2.pNext = &feat12;
             vkGetPhysicalDeviceFeatures2(dev, &feat2);
 
+            if(!feat12.descriptorIndexing || !feat12.descriptorBindingPartiallyBound ||
+               !feat12.descriptorBindingSampledImageUpdateAfterBind || !feat12.runtimeDescriptorArray ||
+               !feat12.shaderSampledImageArrayNonUniformIndexing || !feat12.bufferDeviceAddress ||
+               !feat12.drawIndirectCount) continue;
             if(!feat13.dynamicRendering || !feat13.synchronization2 || !feat13.shaderDemoteToHelperInvocation) continue;
             if(!feat14.pushDescriptor || !feat14.maintenance5 || !feat14.dynamicRenderingLocalRead) continue;
 
@@ -321,11 +327,20 @@ namespace vpbr {
             queueInfos.push_back(qi);
         }
 
-        // Query supported 1.0 and 1.4 features
+        // Query supported 1.0, 1.2, and 1.4 features + descriptor indexing limits
         VkPhysicalDeviceVulkan14Features supported14{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES};
+        VkPhysicalDeviceVulkan12Features supported12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+        supported12.pNext = &supported14;
         VkPhysicalDeviceFeatures2 supported2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
-        supported2.pNext = &supported14;
+        supported2.pNext = &supported12;
         vkGetPhysicalDeviceFeatures2(physicalDevice, &supported2);
+
+        VkPhysicalDeviceDescriptorIndexingProperties diProps{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES};
+        VkPhysicalDeviceProperties2 diProps2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+        diProps2.pNext = &diProps;
+        vkGetPhysicalDeviceProperties2(physicalDevice, &diProps2);
+        maxBindlessTextures = std::min<uint32_t>(4096u, diProps.maxPerStageDescriptorUpdateAfterBindSampledImages);
+        if(maxBindlessTextures == 0) maxBindlessTextures = 1024;
 
         VkPhysicalDeviceFeatures features{};
         if(supported2.features.samplerAnisotropy) {
@@ -336,6 +351,20 @@ namespace vpbr {
             features.depthClamp = VK_TRUE;
             depthClampEnabled = true;
         }
+        if(supported2.features.multiDrawIndirect) {
+            features.multiDrawIndirect = VK_TRUE;
+        }
+        if(supported2.features.drawIndirectFirstInstance) {
+            features.drawIndirectFirstInstance = VK_TRUE;
+        }
+        bindlessEnabled = supported12.descriptorIndexing &&
+            supported12.descriptorBindingPartiallyBound &&
+            supported12.descriptorBindingSampledImageUpdateAfterBind &&
+            supported12.runtimeDescriptorArray &&
+            supported12.shaderSampledImageArrayNonUniformIndexing;
+        indirectCountEnabled = supported12.drawIndirectCount &&
+            supported2.features.multiDrawIndirect &&
+            supported2.features.drawIndirectFirstInstance;
 
         // Verify hostImageCopy supports transitioning/copying directly to SHADER_READ_ONLY_OPTIMAL
         hostImageCopyEnabled = false;
@@ -366,6 +395,16 @@ namespace vpbr {
         feat13.synchronization2 = VK_TRUE;
         feat13.shaderDemoteToHelperInvocation = VK_TRUE;
 
+        VkPhysicalDeviceVulkan12Features feat12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+        feat12.pNext = &feat13;
+        feat12.descriptorIndexing = VK_TRUE;
+        feat12.descriptorBindingPartiallyBound = VK_TRUE;
+        feat12.descriptorBindingSampledImageUpdateAfterBind = VK_TRUE;
+        feat12.runtimeDescriptorArray = VK_TRUE;
+        feat12.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
+        feat12.bufferDeviceAddress = VK_TRUE;
+        feat12.drawIndirectCount = VK_TRUE;
+
         std::vector<const char*> deviceExtensions = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
 
         uint32_t extensionCount{};
@@ -379,7 +418,7 @@ namespace vpbr {
 
         VkDeviceCreateInfo ci{};
         ci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
-        ci.pNext = &feat13;
+        ci.pNext = &feat12;
         ci.queueCreateInfoCount = static_cast<uint32_t>(queueInfos.size());
         ci.pQueueCreateInfos = queueInfos.data();
         ci.pEnabledFeatures = &features;
@@ -392,9 +431,10 @@ namespace vpbr {
         vkGetDeviceQueue(device, presentQueueFamily, 0, &presentQueue);
         vkGetDeviceQueue(device, transferQueueFamily, 0, &transferQueue);
 
-        LOG_INFO("Vulkan 1.4 device created (GQ:%u PQ:%u TQ:%u, aniso:%.0fx, pushDesc:on, maint5:on, localRead:on, hostImgCopy:%s)",
+        LOG_INFO("Vulkan 1.4 device created (GQ:%u PQ:%u TQ:%u, aniso:%.0fx, pushDesc:on, localRead:on, hostImgCopy:%s, bindless:%u, indirectCount:%s)",
                  graphicsQueueFamily, presentQueueFamily, transferQueueFamily,
-                 maxAnisotropy, hostImageCopyEnabled ? "on" : "off");
+                 maxAnisotropy, hostImageCopyEnabled ? "on" : "off",
+                 maxBindlessTextures, indirectCountEnabled ? "on" : "off");
     }
 
     void VulkanContext::createCommandPools() {
@@ -416,6 +456,7 @@ namespace vpbr {
 
     void VulkanContext::createAllocator() {
         VmaAllocatorCreateInfo info{};
+        info.flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
         info.vulkanApiVersion = VK_API_VERSION_1_4;
         info.physicalDevice = physicalDevice;
         info.device = device;

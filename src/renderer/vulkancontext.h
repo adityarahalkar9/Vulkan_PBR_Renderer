@@ -39,6 +39,9 @@ namespace vpbr {
         VkPhysicalDeviceMemoryProperties memoryProperties{};
         bool depthClampEnabled = false;
         bool hostImageCopyEnabled = false;
+        bool bindlessEnabled = false;
+        bool indirectCountEnabled = false;
+        uint32_t maxBindlessTextures = 4096;
         float maxAnisotropy = 1.0f;
 
         VkDebugUtilsMessengerEXT debugMessenger = VK_NULL_HANDLE;

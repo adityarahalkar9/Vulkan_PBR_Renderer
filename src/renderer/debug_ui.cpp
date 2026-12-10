@@ -124,13 +124,23 @@ namespace vpbr {
         if(!initialized || !visible) return;
 
         ImGui::SetNextWindowPos(ImVec2(14.0f, 14.0f), ImGuiCond_FirstUseEver);
-        ImGui::SetNextWindowSize(ImVec2(330.0f, 0.0f), ImGuiCond_FirstUseEver);
+        ImGui::SetNextWindowSize(ImVec2(345.0f, 0.0f), ImGuiCond_FirstUseEver);
 
         if(ImGui::Begin("Vulkan 1.4 Inspector (F4)", &visible)) {
             ImGui::TextUnformatted(ctx.deviceProperties.deviceName);
             const float fps = state.frameDt > 0.0f ? (1.0f / state.frameDt) : 0.0f;
-            ImGui::Text("CPU: %.2f ms (%.0f FPS) | Meshes: %u / %u",
-                        state.frameDt * 1000.0f, fps, state.visibleMeshes, state.totalMeshes);
+            ImGui::Text("CPU: %.2f ms (%.0f FPS) | Instances: %u",
+                        state.frameDt * 1000.0f, fps, state.totalMeshes);
+
+            ImGui::Separator();
+            if(ImGui::CollapsingHeader("GPU-Driven Pipeline (Phase 2)", ImGuiTreeNodeFlags_DefaultOpen)) {
+                ImGui::Text("Bindless Textures: %u / %u", state.bindlessTextures, ctx.maxBindlessTextures);
+                ImGui::Text("Indirect Drawn: %u opaque, %u mask", state.gpuOpaqueDrawn, state.gpuMaskDrawn);
+                ImGui::Text("GPU Culled: %u frustum, %u Hi-Z (%u mips)",
+                            state.gpuFrustumCulled, state.gpuHiZCulled, state.hizMips);
+                if(state.gpuFrustumCull) ImGui::Checkbox("GPU Frustum Culling", state.gpuFrustumCull);
+                if(state.gpuHiZCull) ImGui::Checkbox("Hi-Z Occlusion Culling", state.gpuHiZCull);
+            }
 
             ImGui::Separator();
             if(ImGui::CollapsingHeader("Render Graph GPU Timings", ImGuiTreeNodeFlags_DefaultOpen)) {
@@ -173,10 +183,13 @@ namespace vpbr {
             }
 
             ImGui::Separator();
-            if(ImGui::CollapsingHeader("Camera", ImGuiTreeNodeFlags_DefaultOpen)) {
+            if(ImGui::CollapsingHeader("Camera (Blender Orbit)", ImGuiTreeNodeFlags_DefaultOpen)) {
                 bool orbit = scene.camera.orbitMode;
                 if(ImGui::Checkbox("Orbit Mode (Tab)", &orbit)) {
                     scene.camera.setOrbitMode(orbit);
+                }
+                if(ImGui::Button("Reset View (F / Home)")) {
+                    scene.camera.resetView();
                 }
                 ImGui::Text("Pos: (%.2f, %.2f, %.2f)",
                             scene.camera.position.x, scene.camera.position.y, scene.camera.position.z);

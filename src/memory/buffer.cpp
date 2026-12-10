@@ -58,6 +58,27 @@ namespace vpbr {
         mappedData = info.pMappedData;
     }
 
+    void Buffer::createHostReadback(VmaAllocator allocator, VkDeviceSize size, VkBufferUsageFlags usage) {
+        if(buffer || !size) throw std::logic_error("Buffer requires an empty destination and nonzero size");
+        owner = allocator;
+        this->size = size;
+
+        VkBufferCreateInfo bufInfo{};
+        bufInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bufInfo.size = size;
+        bufInfo.usage = usage;
+        bufInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+        VmaAllocationCreateInfo allocInfo{};
+        allocInfo.usage = VMA_MEMORY_USAGE_AUTO;
+        allocInfo.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT |
+            VMA_ALLOCATION_CREATE_MAPPED_BIT;
+
+        VmaAllocationInfo info{};
+        VK_CHECK(vmaCreateBuffer(allocator, &bufInfo, &allocInfo, &buffer, &allocation, &info), "Failed to create readback buffer");
+        mappedData = info.pMappedData;
+    }
+
     void Buffer::destroy(VmaAllocator allocator) noexcept {
         if(buffer != VK_NULL_HANDLE) {
             vmaDestroyBuffer(allocator, buffer, allocation);
@@ -91,6 +112,13 @@ namespace vpbr {
     void Buffer::unmap(VmaAllocator allocator) {
         if(mappedData) return;
         vmaUnmapMemory(allocator, allocation);
+    }
+
+    VkDeviceAddress Buffer::deviceAddress(VkDevice device) const {
+        if(buffer == VK_NULL_HANDLE) return 0;
+        VkBufferDeviceAddressInfo info{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+        info.buffer = buffer;
+        return vkGetBufferDeviceAddress(device, &info);
     }
 
 }

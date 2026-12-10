@@ -18,10 +18,13 @@ add_executable(VulkanPBR
     src/core/options.cpp
     src/memory/buffer.cpp
     src/memory/image.cpp
+    src/renderer/bindless.cpp
     src/renderer/capture.cpp
     src/renderer/debug_ui.cpp
     src/renderer/environment.cpp
+    src/renderer/gpu_scene.cpp
     src/renderer/gpu_timer.cpp
+    src/renderer/hiz.cpp
     src/renderer/mesh_loader.cpp
     src/renderer/render_graph.cpp
     src/renderer/renderer.cpp
@@ -46,6 +49,7 @@ foreach(shader IN ITEMS
     shadow.vert shadow.frag
     skybox.vert skybox.frag
     post.vert post.frag
+    hiz_reduce.comp cull_instances.comp
     ibl_equirect_to_cube.comp ibl_irradiance.comp ibl_prefilter.comp ibl_brdf.comp)
     set(source "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${shader}")
     set(output "${runtime_dir}/shaders/${shader}.spv")
@@ -56,14 +60,6 @@ foreach(shader IN ITEMS
     list(APPEND shaders "${output}")
 endforeach()
 
-set(pbr_mask_source "${CMAKE_CURRENT_SOURCE_DIR}/shaders/pbr.frag")
-set(pbr_mask_output "${runtime_dir}/shaders/pbr_mask.frag.spv")
-add_custom_command(OUTPUT "${pbr_mask_output}"
-    COMMAND "${CMAKE_COMMAND}" -E make_directory "${runtime_dir}/shaders"
-    COMMAND "${GLSLANG_VALIDATOR}" --target-env vulkan1.4 -V -DALPHA_MASK "${pbr_mask_source}" -o "${pbr_mask_output}"
-    DEPENDS "${pbr_mask_source}" VERBATIM)
-list(APPEND shaders "${pbr_mask_output}")
-
 add_custom_target(compile_shaders DEPENDS ${shaders})
 add_dependencies(VulkanPBR compile_shaders)
 
@@ -71,7 +67,7 @@ include(CTest)
 if(BUILD_TESTING)
     add_executable(renderer_tests tests/renderer_tests.cpp src/core/options.cpp src/renderer/render_graph.cpp src/renderer/gpu_timer.cpp)
     target_compile_features(renderer_tests PRIVATE cxx_std_20)
-    target_compile_definitions(renderer_tests PRIVATE GLM_FORCE_DEPTH_ZERO_TO_ONE)
+    target_compile_definitions(renderer_tests PRIVATE GLM_FORCE_DEPTH_ZERO_TO_ONE NOMINMAX)
     target_include_directories(renderer_tests PRIVATE src)
     target_link_libraries(renderer_tests PRIVATE glm::glm Vulkan::Vulkan GPUOpen::VulkanMemoryAllocator SDL3::SDL3)
     add_test(NAME renderer_core COMMAND renderer_tests)

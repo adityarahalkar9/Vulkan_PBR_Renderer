@@ -5,9 +5,12 @@
 #include <glm/glm.hpp>
 #include <vector>
 #include "core/options.h"
+#include "renderer/bindless.h"
 #include "renderer/debug_ui.h"
 #include "renderer/environment.h"
+#include "renderer/gpu_scene.h"
 #include "renderer/gpu_timer.h"
+#include "renderer/hiz.h"
 #include "renderer/render_graph.h"
 
 #include "renderer/swapchain.h"
@@ -45,10 +48,9 @@ namespace vpbr {
         void createShadowPipelines(VulkanContext& ctx);
         void createPostPipeline(VulkanContext& ctx, Swapchain& swapchain);
         void createUniformBuffers(VulkanContext& ctx, size_t imageCount);
-        void createDescriptorPool(VulkanContext& ctx, size_t frameCount, size_t materials);
+        void createDescriptorPool(VulkanContext& ctx, size_t frameCount);
         void createGlobalDescriptorSets(VulkanContext& ctx, size_t imageCount);
         void createLightingDescriptorSet(VulkanContext& ctx);
-        void createMaterialDescriptorSets(VulkanContext& ctx, Scene& scene);
         void createCommandBuffers(VulkanContext& ctx);
         void createSyncObjects(VulkanContext& ctx);
         void createPresentSemaphores(VulkanContext& ctx, size_t count);
@@ -61,7 +63,6 @@ namespace vpbr {
 
         // Descriptor layouts
         VkDescriptorSetLayout globalSetLayout = VK_NULL_HANDLE;
-        VkDescriptorSetLayout materialSetLayout = VK_NULL_HANDLE;
         VkDescriptorSetLayout lightingSetLayout = VK_NULL_HANDLE;
         VkDescriptorSetLayout postSetLayout = VK_NULL_HANDLE; // Push descriptor layout (Vulkan 1.4)
 
@@ -81,6 +82,14 @@ namespace vpbr {
         VkDescriptorPool descriptorPool = VK_NULL_HANDLE;
         std::vector<VkDescriptorSet> globalDescriptorSets;
         VkDescriptorSet lightingDescriptorSet = VK_NULL_HANDLE;
+
+        // Phase 2: Bindless heap, GPU-driven scene & Hi-Z pyramid
+        BindlessHeap bindlessHeap;
+        GpuScene gpuScene;
+        HiZPyramid hizPyramid;
+        GpuCullStats lastCullStats{};
+        bool gpuFrustumCull = true;
+        bool gpuHiZCull = true;
 
         // Offscreen HDR color buffer
         Image hdrImage;
@@ -129,7 +138,12 @@ namespace vpbr {
         bool encodeSrgb = false;
         float lastDeltaTime = 0.0f;
         glm::mat4 cachedView{1.0f};
+        glm::mat4 cachedProj{1.0f};
         glm::mat4 cachedViewProj{1.0f};
+        glm::mat4 prevView{1.0f};
+        glm::mat4 prevProj{1.0f};
+        glm::mat4 prevViewProj{1.0f};
+        bool hasPrevCamera = false;
     };
 
 } // namespace vpbr

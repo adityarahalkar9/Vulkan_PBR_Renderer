@@ -1,0 +1,161 @@
+#version 460
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct GpuInstance {
+    mat4 model;
+    mat4 normalMatrix;
+    vec4 boundingSphere;
+    uint firstIndex;
+    uint indexCount;
+    int vertexOffset;
+    uint materialIndex;
+    uint bucket;
+    uint flags;
+    uint _pad0;
+    uint _pad1;
+};
+
+struct DrawIndexedIndirectCommand {
+    uint indexCount;
+    uint instanceCount;
+    uint firstIndex;
+    int vertexOffset;
+    uint firstInstance;
+};
+
+layout(set = 0, binding = 0) uniform CullUBO {
+    vec4 frustumPlanes[6];
+    mat4 prevView;
+    mat4 prevProj;
+    mat4 prevViewProj;
+    uint instanceCount;
+    uint enableFrustum;
+    uint enableHiZ;
+    uint hizWidth;
+    uint hizHeight;
+    uint hizMips;
+    float nearPlane;
+    float _pad;
+} cull;
+
+layout(std430, set = 0, binding = 1) readonly buffer InstanceBuffer {
+    GpuInstance instances[];
+};
+
+layout(std430, set = 0, binding = 2) writeonly buffer IndirectOpaqueBuffer {
+    DrawIndexedIndirectCommand opaqueCmds[];
+};
+
+layout(std430, set = 0, binding = 3) writeonly buffer IndirectMaskBuffer {
+    DrawIndexedIndirectCommand maskCmds[];
+};
+
+layout(std430, set = 0, binding = 4) writeonly buffer VisibleOpaqueBuffer {
+    uint visibleOpaqueIds[];
+};
+
+layout(std430, set = 0, binding = 5) writeonly buffer VisibleMaskBuffer {
+    uint visibleMaskIds[];
+};
+
+layout(std430, set = 0, binding = 6) buffer DrawCountBuffer {
+    uint opaqueCount;
+    uint maskCount;
+    uint frustumCulled;
+    uint hizCulled;
+} counts;
+
+layout(set = 0, binding = 7) uniform sampler2D hizPyramid;
+
+bool passesFrustum(vec3 center, float radius) {
+    for (int i = 0; i < 6; ++i) {
+        if (dot(cull.frustumPlanes[i].xyz, center) + cull.frustumPlanes[i].w < -radius) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool passesHiZ(vec3 worldCenter, float radius) {
+    vec3 viewCenter = (cull.prevView * vec4(worldCenter, 1.0)).xyz;
+    // Right-handed view space: camera looks down -Z; never cull if sphere touches near plane
+    if (viewCenter.z + radius >= -cull.nearPlane) {
+        return true;
+    }
+
+    vec2 minNDC = vec2(1e30);
+    vec2 maxNDC = vec2(-1e30);
+    float minZ = 1.0;
+
+    for (int i = 0; i < 8; ++i) {
+        vec3 offset = vec3(
+            (i & 1) != 0 ? radius : -radius,
+            (i & 2) != 0 ? radius : -radius,
+            (i & 4) != 0 ? radius : -radius
+        );
+        vec4 clip = cull.prevProj * vec4(viewCenter + offset, 1.0);
+        if (clip.w <= 1e-5) return true;
+        vec3 ndc = clip.xyz / clip.w;
+        minNDC = min(minNDC, ndc.xy);
+        maxNDC = max(maxNDC, ndc.xy);
+        minZ = min(minZ, ndc.z);
+    }
+
+    // Skip Hi-Z rejection if object was outside previous frame's viewport
+    if (maxNDC.x < -1.0 || minNDC.x > 1.0 || maxNDC.y < -1.0 || minNDC.y > 1.0) {
+        return true;
+    }
+
+    vec2 uvMin = clamp(minNDC * 0.5 + 0.5, vec2(0.0), vec2(1.0));
+    vec2 uvMax = clamp(maxNDC * 0.5 + 0.5, vec2(0.0), vec2(1.0));
+
+    vec2 sizePx = (uvMax - uvMin) * vec2(float(cull.hizWidth), float(cull.hizHeight));
+    float maxDim = max(max(sizePx.x, sizePx.y), 1.0);
+    float mip = clamp(ceil(log2(maxDim)), 0.0, float(cull.hizMips - 1u));
+
+    float d0 = textureLod(hizPyramid, vec2(uvMin.x, uvMin.y), mip).r;
+    float d1 = textureLod(hizPyramid, vec2(uvMax.x, uvMin.y), mip).r;
+    float d2 = textureLod(hizPyramid, vec2(uvMin.x, uvMax.y), mip).r;
+    float d3 = textureLod(hizPyramid, vec2(uvMax.x, uvMax.y), mip).r;
+    float occluderDepth = max(max(d0, d1), max(d2, d3));
+
+    return minZ <= occluderDepth + 1e-4;
+}
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= cull.instanceCount) return;
+
+    GpuInstance inst = instances[idx];
+    // Transparent (bucket == 2) draws are sorted back-to-front on CPU
+    if (inst.bucket > 1u || inst.indexCount == 0u) return;
+
+    if (cull.enableFrustum != 0u && !passesFrustum(inst.boundingSphere.xyz, inst.boundingSphere.w)) {
+        atomicAdd(counts.frustumCulled, 1u);
+        return;
+    }
+
+    if (cull.enableHiZ != 0u && !passesHiZ(inst.boundingSphere.xyz, inst.boundingSphere.w)) {
+        atomicAdd(counts.hizCulled, 1u);
+        return;
+    }
+
+    if (inst.bucket == 0u) {
+        uint slot = atomicAdd(counts.opaqueCount, 1u);
+        opaqueCmds[slot].indexCount = inst.indexCount;
+        opaqueCmds[slot].instanceCount = 1u;
+        opaqueCmds[slot].firstIndex = inst.firstIndex;
+        opaqueCmds[slot].vertexOffset = inst.vertexOffset;
+        opaqueCmds[slot].firstInstance = slot;
+        visibleOpaqueIds[slot] = idx;
+    } else {
+        uint slot = atomicAdd(counts.maskCount, 1u);
+        maskCmds[slot].indexCount = inst.indexCount;
+        maskCmds[slot].instanceCount = 1u;
+        maskCmds[slot].firstIndex = inst.firstIndex;
+        maskCmds[slot].vertexOffset = inst.vertexOffset;
+        maskCmds[slot].firstInstance = slot;
+        visibleMaskIds[slot] = idx;
+    }
+}

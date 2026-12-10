@@ -14,10 +14,12 @@ namespace vpbr {
 
         void create(VmaAllocator allocator, VkDeviceSize size, VkBufferUsageFlags usage, VmaMemoryUsage memUsage);
         void createHostVisible(VmaAllocator allocator, VkDeviceSize size, VkBufferUsageFlags usage);
+        void createHostReadback(VmaAllocator allocator, VkDeviceSize size, VkBufferUsageFlags usage);
         void destroy(VmaAllocator allocator) noexcept;
         void upload(VmaAllocator allocator, const void* data, VkDeviceSize size);
         void* map(VmaAllocator allocator);
         void unmap(VmaAllocator allocator);
+        VkDeviceAddress deviceAddress(VkDevice device) const;
 
         VkBuffer buffer = VK_NULL_HANDLE;
         VmaAllocation allocation = VK_NULL_HANDLE;

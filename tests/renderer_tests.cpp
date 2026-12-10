@@ -1,7 +1,10 @@
 #include "renderer/render_graph.h"
+#include "renderer/gpu_scene.h"
+#include "renderer/hiz.h"
 #include "core/options.h"
 #include "scene/visibility.h"
 #include <glm/gtc/matrix_transform.hpp>
+#include <cmath>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -41,7 +44,7 @@ int main() {
             check(rejected, "invalid option accepted");
         }
 
-        // RenderGraph compilation and barrier synthesis tests
+        // Phase 1: RenderGraph compilation and barrier synthesis tests
         {
             RenderGraph rg;
             const auto shadowImg = reinterpret_cast<VkImage>(static_cast<uintptr_t>(0x1));
@@ -111,12 +114,42 @@ int main() {
 
             const auto& finalBarriers = rg.getFinalImageBarriers();
             bool hasSwapPresent = false;
-            for (const auto& b : finalBarriers) {
-                if (b.image == swapImg && b.newLayout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR) {
+            for(const auto& b : finalBarriers) {
+                if(b.image == swapImg && b.newLayout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR) {
                     hasSwapPresent = true;
                 }
             }
             check(hasSwapPresent, "Swapchain final transition to PRESENT_SRC_KHR");
+        }
+
+        // Phase 2: Frustum plane extraction, world bounding sphere, and Hi-Z mip count tests
+        {
+            check(computeHiZMipCount(1, 1) == 1, "1x1 Hi-Z mip count");
+            check(computeHiZMipCount(800, 450) == 10, "800x450 Hi-Z mip count");
+            check(computeHiZMipCount(1024, 512) == 11, "1024x512 Hi-Z mip count");
+
+            glm::mat4 proj = glm::perspective(glm::radians(60.0f), 16.0f / 9.0f, 0.1f, 100.0f);
+            proj[1][1] *= -1.0f;
+            const glm::mat4 view = glm::lookAt(glm::vec3(0, 0, 5), glm::vec3(0, 0, 0), glm::vec3(0, 1, 0));
+            glm::vec4 planes[6];
+            extractFrustumPlanes(proj * view, planes);
+
+            auto sphereVisible = [&](const glm::vec3& c, float r) {
+                for(int i = 0; i < 6; ++i) {
+                    if(glm::dot(glm::vec3(planes[i]), c) + planes[i].w < -r) return false;
+                }
+                return true;
+            };
+            check(sphereVisible(glm::vec3(0, 0, 0), 0.5f), "origin sphere visible");
+            check(!sphereVisible(glm::vec3(0, 0, 10), 0.5f), "behind camera sphere culled");
+            check(!sphereVisible(glm::vec3(50, 0, 0), 0.5f), "far right sphere culled");
+
+            const Bounds unitBox{glm::vec3(-1.0f), glm::vec3(1.0f)};
+            const glm::mat4 scaled = glm::translate(glm::mat4(1.0f), glm::vec3(2, 3, 4)) *
+                                     glm::scale(glm::mat4(1.0f), glm::vec3(2.0f, 1.0f, 1.0f));
+            const glm::vec4 bs = computeWorldBoundingSphere(unitBox, scaled);
+            check(glm::length(glm::vec3(bs) - glm::vec3(2, 3, 4)) < 1e-4f, "bounding sphere center");
+            check(std::abs(bs.w - 2.0f * std::sqrt(3.0f)) < 1e-3f, "bounding sphere radius");
         }
     }
     catch(const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }

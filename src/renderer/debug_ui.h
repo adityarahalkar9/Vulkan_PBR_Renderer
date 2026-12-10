@@ -2,6 +2,7 @@
 
 #include <vulkan/vulkan.h>
 #include <SDL3/SDL.h>
+#include <cstdint>
 
 namespace vpbr {
 
@@ -15,8 +16,16 @@ namespace vpbr {
         int* toneMapper = nullptr;
         float* exposureStops = nullptr;
         bool* shadowsEnabled = nullptr;
+        bool* gpuFrustumCull = nullptr;
+        bool* gpuHiZCull = nullptr;
         unsigned visibleMeshes = 0;
         unsigned totalMeshes = 0;
+        uint32_t gpuOpaqueDrawn = 0;
+        uint32_t gpuMaskDrawn = 0;
+        uint32_t gpuFrustumCulled = 0;
+        uint32_t gpuHiZCulled = 0;
+        uint32_t bindlessTextures = 0;
+        uint32_t hizMips = 0;
         float frameDt = 0.0f;
     };
 
