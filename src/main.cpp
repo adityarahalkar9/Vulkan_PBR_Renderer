@@ -40,7 +40,7 @@ namespace {
             else loadGltf(scene, ctx, options.model);
             Renderer renderer;
             ScopeExit releaseRenderer([&] { renderer.cleanup(ctx); });
-            renderer.init(ctx, swapchain, scene, options);
+            renderer.init(ctx, swapchain, scene, options, window);
 
             Timer timer;
             timer.start();
@@ -90,7 +90,7 @@ namespace {
                     const auto& gpu = renderer.gpuTiming();
                     if(gpu.hasResult) {
                         const auto used = std::char_traits<char>::length(title);
-                        std::snprintf(title + used, sizeof(title) - used, " | GPU %.2f ms", gpu.shadowMs + gpu.mainMs);
+                        std::snprintf(title + used, sizeof(title) - used, " | GPU %.2f ms", gpu.totalMs());
                     }
                     SDL_SetWindowTitle(window, title);
                     intervalFrames = 0;
@@ -104,7 +104,8 @@ namespace {
                 }
             }
             const auto& gpu = renderer.gpuTiming();
-            if(gpu.hasResult) LOG_INFO("Last completed GPU timings: shadow %.3f ms, main %.3f ms.", gpu.shadowMs, gpu.mainMs);
+            if(gpu.hasResult) LOG_INFO("Last completed GPU timings: shadow %.3f ms, main %.3f ms, total %.3f ms.",
+                                       gpu.shadowMs, gpu.mainMs, gpu.totalMs());
             LOG_INFO("Rendered %llu frames.", static_cast<unsigned long long>(frames));
         }
         return options.validation && ctx.validationErrors.load() ? EXIT_FAILURE : EXIT_SUCCESS;

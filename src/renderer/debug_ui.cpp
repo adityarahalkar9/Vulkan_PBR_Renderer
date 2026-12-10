@@ -1,0 +1,211 @@
+#include "renderer/debug_ui.h"
+#include "renderer/gpu_timer.h"
+#include "renderer/swapchain.h"
+#include "renderer/vulkancontext.h"
+#include "scene/scene.h"
+#include "core/options.h"
+
+#include <imgui.h>
+#include <imgui_impl_sdl3.h>
+#include <imgui_impl_vulkan.h>
+
+#include <algorithm>
+#include <array>
+
+namespace vpbr {
+
+    namespace {
+        template <typename InitInfo>
+        void configureDynamicRendering(InitInfo& info, const VkPipelineRenderingCreateInfo& renderingInfo) {
+            if constexpr (requires { info.PipelineInfoMain; }) {
+                info.PipelineInfoMain.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
+                info.PipelineInfoMain.PipelineRenderingCreateInfo = renderingInfo;
+            } else {
+                info.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
+                info.PipelineRenderingCreateInfo = renderingInfo;
+            }
+        }
+    } // namespace
+
+    void DebugUI::initVulkanBackend(VulkanContext& ctx, Swapchain& swapchain) {
+        colorFormat = swapchain.imageFormat;
+
+        VkPipelineRenderingCreateInfo renderingInfo{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+        renderingInfo.colorAttachmentCount = 1;
+        renderingInfo.pColorAttachmentFormats = &colorFormat;
+
+        ImGui_ImplVulkan_InitInfo info{};
+        info.ApiVersion = VK_API_VERSION_1_4;
+        info.Instance = ctx.instance;
+        info.PhysicalDevice = ctx.physicalDevice;
+        info.Device = ctx.device;
+        info.QueueFamily = ctx.graphicsQueueFamily;
+        info.Queue = ctx.graphicsQueue;
+        info.DescriptorPoolSize = 16;
+        info.MinImageCount = static_cast<uint32_t>(std::max<size_t>(2, swapchain.images.size()));
+        info.ImageCount = static_cast<uint32_t>(std::max<size_t>(2, swapchain.images.size()));
+        info.UseDynamicRendering = true;
+        configureDynamicRendering(info, renderingInfo);
+
+        ImGui_ImplVulkan_Init(&info);
+        vulkanInitialized = true;
+    }
+
+    void DebugUI::init(VulkanContext& ctx, Swapchain& swapchain, SDL_Window* window) {
+        if(!window || initialized) return;
+
+        IMGUI_CHECKVERSION();
+        ImGui::CreateContext();
+        ImGuiIO& io = ImGui::GetIO();
+        io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+        io.IniFilename = nullptr;
+
+        ImGui::StyleColorsDark();
+        ImGuiStyle& style = ImGui::GetStyle();
+        style.WindowRounding = 6.0f;
+        style.FrameRounding = 4.0f;
+        style.GrabRounding = 4.0f;
+        style.WindowBorderSize = 1.0f;
+        style.Colors[ImGuiCol_WindowBg] = ImVec4(0.06f, 0.08f, 0.11f, 0.88f);
+        style.Colors[ImGuiCol_Header] = ImVec4(0.08f, 0.45f, 0.68f, 0.75f);
+        style.Colors[ImGuiCol_FrameBg] = ImVec4(0.12f, 0.16f, 0.22f, 0.90f);
+
+        ImGui_ImplSDL3_InitForVulkan(window);
+        initVulkanBackend(ctx, swapchain);
+        initialized = true;
+    }
+
+    void DebugUI::recreate(VulkanContext& ctx, Swapchain& swapchain) {
+        if(!initialized) return;
+        if(swapchain.imageFormat != colorFormat) {
+            if(vulkanInitialized) {
+                ImGui_ImplVulkan_Shutdown();
+                vulkanInitialized = false;
+            }
+            initVulkanBackend(ctx, swapchain);
+        }
+    }
+
+    void DebugUI::cleanup(VkDevice device) {
+        if(!initialized) return;
+        if(device != VK_NULL_HANDLE) vkDeviceWaitIdle(device);
+        if(vulkanInitialized) {
+            ImGui_ImplVulkan_Shutdown();
+            vulkanInitialized = false;
+        }
+        ImGui_ImplSDL3_Shutdown();
+        ImGui::DestroyContext();
+        initialized = false;
+    }
+
+    bool DebugUI::handleEvent(const SDL_Event& event) {
+        if(!initialized || !visible) return false;
+        return ImGui_ImplSDL3_ProcessEvent(&event);
+    }
+
+    bool DebugUI::wantsMouse() const {
+        return initialized && visible && ImGui::GetIO().WantCaptureMouse;
+    }
+
+    bool DebugUI::wantsKeyboard() const {
+        return initialized && visible && ImGui::GetIO().WantCaptureKeyboard;
+    }
+
+    void DebugUI::beginFrame() {
+        if(!initialized || !visible) return;
+        ImGui_ImplVulkan_NewFrame();
+        ImGui_ImplSDL3_NewFrame();
+        ImGui::NewFrame();
+    }
+
+    void DebugUI::drawInspector(const VulkanContext& ctx, const GpuTimer& timer,
+                                Scene& scene, DebugUIState& state)
+    {
+        if(!initialized || !visible) return;
+
+        ImGui::SetNextWindowPos(ImVec2(14.0f, 14.0f), ImGuiCond_FirstUseEver);
+        ImGui::SetNextWindowSize(ImVec2(330.0f, 0.0f), ImGuiCond_FirstUseEver);
+
+        if(ImGui::Begin("Vulkan 1.4 Inspector (F4)", &visible)) {
+            ImGui::TextUnformatted(ctx.deviceProperties.deviceName);
+            const float fps = state.frameDt > 0.0f ? (1.0f / state.frameDt) : 0.0f;
+            ImGui::Text("CPU: %.2f ms (%.0f FPS) | Meshes: %u / %u",
+                        state.frameDt * 1000.0f, fps, state.visibleMeshes, state.totalMeshes);
+
+            ImGui::Separator();
+            if(ImGui::CollapsingHeader("Render Graph GPU Timings", ImGuiTreeNodeFlags_DefaultOpen)) {
+                if(timer.hasResult) {
+                    const double total = std::max(0.0001, timer.totalMs());
+                    ImGui::Text("Total GPU: %.3f ms", timer.totalMs());
+                    for(const auto& p : timer.passes()) {
+                        const float frac = static_cast<float>(p.ms / total);
+                        ImGui::Text("%-12s %6.3f ms", p.name.c_str(), p.ms);
+                        ImGui::SameLine();
+                        ImGui::ProgressBar(frac, ImVec2(-1.0f, 0.0f), "");
+                    }
+                } else {
+                    ImGui::TextDisabled("Collecting GPU timestamps...");
+                }
+            }
+
+            ImGui::Separator();
+            if(ImGui::CollapsingHeader("Lighting & Post-Process", ImGuiTreeNodeFlags_DefaultOpen)) {
+                if(state.exposureStops) {
+                    ImGui::SliderFloat("Exposure (EV)", state.exposureStops, -8.0f, 8.0f, "%+.1f");
+                }
+                if(state.toneMapper) {
+                    static constexpr std::array<const char*, 3> toneMappers = {
+                        "Khronos PBR Neutral", "ACES Filmic", "Reinhard"
+                    };
+                    ImGui::Combo("Tone Mapper (F3)", state.toneMapper,
+                                 toneMappers.data(), static_cast<int>(toneMappers.size()));
+                }
+                if(state.debugView) {
+                    static constexpr std::array<const char*, 7> viewLabels = {
+                        "lit", "albedo", "normal", "metallic", "roughness", "occlusion", "shadow"
+                    };
+                    ImGui::Combo("Debug View (F1)", state.debugView,
+                                 viewLabels.data(), static_cast<int>(viewLabels.size()));
+                }
+                if(state.shadowsEnabled) {
+                    ImGui::Checkbox("Directional Shadows (F2)", state.shadowsEnabled);
+                }
+            }
+
+            ImGui::Separator();
+            if(ImGui::CollapsingHeader("Camera", ImGuiTreeNodeFlags_DefaultOpen)) {
+                bool orbit = scene.camera.orbitMode;
+                if(ImGui::Checkbox("Orbit Mode (Tab)", &orbit)) {
+                    scene.camera.setOrbitMode(orbit);
+                }
+                ImGui::Text("Pos: (%.2f, %.2f, %.2f)",
+                            scene.camera.position.x, scene.camera.position.y, scene.camera.position.z);
+            }
+        }
+        ImGui::End();
+        ImGui::Render();
+    }
+
+    void DebugUI::render(VkCommandBuffer cmd, VkImageView targetView, VkExtent2D extent) {
+        if(!initialized || !visible) return;
+        ImDrawData* drawData = ImGui::GetDrawData();
+        if(!drawData) return;
+
+        VkRenderingAttachmentInfo colorAtt{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        colorAtt.imageView = targetView;
+        colorAtt.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        colorAtt.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        colorAtt.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+
+        VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+        ri.renderArea.extent = extent;
+        ri.layerCount = 1;
+        ri.colorAttachmentCount = 1;
+        ri.pColorAttachments = &colorAtt;
+
+        vkCmdBeginRendering(cmd, &ri);
+        ImGui_ImplVulkan_RenderDrawData(drawData, cmd);
+        vkCmdEndRendering(cmd);
+    }
+
+} // namespace vpbr

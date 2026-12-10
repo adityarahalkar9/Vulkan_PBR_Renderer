@@ -1,3 +1,4 @@
+#include "renderer/render_graph.h"
 #include "core/options.h"
 #include "scene/visibility.h"
 #include <glm/gtc/matrix_transform.hpp>
@@ -38,6 +39,84 @@ int main() {
             try { parse(args); }
             catch(const std::invalid_argument&) { rejected = true; }
             check(rejected, "invalid option accepted");
+        }
+
+        // RenderGraph compilation and barrier synthesis tests
+        {
+            RenderGraph rg;
+            const auto shadowImg = reinterpret_cast<VkImage>(static_cast<uintptr_t>(0x1));
+            const auto hdrImg    = reinterpret_cast<VkImage>(static_cast<uintptr_t>(0x2));
+            const auto swapImg   = reinterpret_cast<VkImage>(static_cast<uintptr_t>(0x3));
+
+            const auto shadow = rg.importImage(RGImageImport{
+                .name          = "Shadow",
+                .image         = shadowImg,
+                .view          = VK_NULL_HANDLE,
+                .aspect        = VK_IMAGE_ASPECT_DEPTH_BIT,
+                .mipLevels     = 1,
+                .layerCount    = 1,
+                .initialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+                .initialStage  = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                .initialAccess = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                .finalLayout   = VK_IMAGE_LAYOUT_UNDEFINED,
+                .finalStage    = VK_PIPELINE_STAGE_2_NONE,
+                .finalAccess   = VK_ACCESS_2_NONE
+            });
+            const auto hdr = rg.importImage(RGImageImport{
+                .name          = "Hdr",
+                .image         = hdrImg,
+                .view          = VK_NULL_HANDLE,
+                .aspect        = VK_IMAGE_ASPECT_COLOR_BIT,
+                .mipLevels     = 1,
+                .layerCount    = 1,
+                .initialLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                .initialStage  = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                .initialAccess = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                .finalLayout   = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                .finalStage    = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                .finalAccess   = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT
+            });
+            const auto swap = rg.importImage(RGImageImport{
+                .name          = "Swap",
+                .image         = swapImg,
+                .view          = VK_NULL_HANDLE,
+                .aspect        = VK_IMAGE_ASPECT_COLOR_BIT,
+                .mipLevels     = 1,
+                .layerCount    = 1,
+                .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+                .initialStage  = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                .initialAccess = VK_ACCESS_2_NONE,
+                .finalLayout   = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                .finalStage    = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                .finalAccess   = VK_ACCESS_2_NONE
+            });
+
+            rg.addPass("Shadow", [&](RGPassBuilder& b) {
+                b.write(shadow, RGImageUsage::DepthAttachmentWrite);
+            }, nullptr);
+            rg.addPass("Main", [&](RGPassBuilder& b) {
+                b.read(shadow, RGImageUsage::DepthShaderRead);
+                b.write(hdr, RGImageUsage::ColorAttachmentWrite);
+            }, nullptr);
+            rg.addPass("Post", [&](RGPassBuilder& b) {
+                b.read(hdr, RGImageUsage::FragmentShaderRead);
+                b.write(swap, RGImageUsage::ColorAttachmentWrite);
+            }, nullptr);
+
+            rg.compile();
+            check(rg.passCount() == 3, "3 passes registered");
+            check(rg.passImageBarrierCount(0) == 1, "Shadow pass needs 1 barrier");
+            check(rg.passImageBarrierCount(1) == 2, "Main pass needs 2 barriers (shadow + hdr)");
+            check(rg.passImageBarrierCount(2) == 2, "Post pass needs 2 barriers (hdr + swap)");
+
+            const auto& finalBarriers = rg.getFinalImageBarriers();
+            bool hasSwapPresent = false;
+            for (const auto& b : finalBarriers) {
+                if (b.image == swapImg && b.newLayout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR) {
+                    hasSwapPresent = true;
+                }
+            }
+            check(hasSwapPresent, "Swapchain final transition to PRESENT_SRC_KHR");
         }
     }
     catch(const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }

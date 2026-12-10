@@ -65,19 +65,33 @@ namespace vpbr {
         glm::vec3 right = glm::vec3(1.0f, 0.0f, 0.0f);
         glm::vec3 worldUp = glm::vec3(0.0f, 1.0f, 0.0f);
 
-        // Orbit mode state
-        bool orbitMode = false;
+        // Orbit mode (default: Blender-style turntable)
+        bool orbitMode = true;
         glm::vec3 orbitTarget = glm::vec3(0.0f, 1.5f, 0.0f);
         float orbitDistance = 5.0f;
 
         float yaw = -90.0f;
         float pitch = 0.0f;
         float movementSpeed = 3.0f;
-        float mouseSensitivity = 0.1f;
+        float mouseSensitivity = 0.28f;
 
         float fov = 60.0f;
         float nearPlane = 0.1f;
         float farPlane = 100.0f;
+
+        // Smooth damping targets
+        bool targetsInitialized = false;
+        float targetYaw = -90.0f;
+        float targetPitch = 0.0f;
+        float targetDistance = 5.0f;
+        glm::vec3 targetOrbit = glm::vec3(0.0f, 1.5f, 0.0f);
+        glm::vec3 targetPosition = glm::vec3(0.0f, 1.8f, 5.0f);
+
+        // Saved home view for F / Home reset
+        float homeYaw = -90.0f;
+        float homePitch = 0.0f;
+        float homeDistance = 5.0f;
+        glm::vec3 homeOrbit = glm::vec3(0.0f, 1.5f, 0.0f);
 
         glm::mat4 getViewMatrix() const {
             return glm::lookAt(position, position + front, up);
@@ -90,7 +104,7 @@ namespace vpbr {
             return proj;
         }
 
-        void updateCameraVectors() {
+        void computeBasis() {
             glm::vec3 f;
             f.x = std::cos(glm::radians(yaw)) * std::cos(glm::radians(pitch));
             f.y = std::sin(glm::radians(pitch));
@@ -98,20 +112,111 @@ namespace vpbr {
             front = glm::normalize(f);
             right = glm::normalize(glm::cross(front, worldUp));
             up = glm::normalize(glm::cross(right, front));
-            if(orbitMode) {
+        }
+
+        void ensureTargets() {
+            if(targetsInitialized) return;
+            computeBasis();
+            orbitDistance = std::max(0.5f, glm::length(orbitTarget - position));
+            // Keep exact initial framing while placing pivot directly along front ray
+            orbitTarget = position + front * orbitDistance;
+            targetYaw = homeYaw = yaw;
+            targetPitch = homePitch = pitch;
+            targetDistance = homeDistance = orbitDistance;
+            targetOrbit = homeOrbit = orbitTarget;
+            targetPosition = position;
+            targetsInitialized = true;
+        }
+
+        void updateCameraVectors() {
+            computeBasis();
+            if(orbitMode && targetsInitialized) {
                 position = orbitTarget - front * orbitDistance;
             }
         }
 
+        void orbit(float dx, float dy) {
+            ensureTargets();
+            targetYaw += dx * mouseSensitivity;
+            targetPitch = std::clamp(targetPitch - dy * mouseSensitivity, -89.0f, 89.0f);
+        }
+
+        void pan(float dx, float dy, float viewportHeight) {
+            ensureTargets();
+            const float dist = orbitMode
+                ? targetDistance
+                : std::max(1.0f, glm::length(targetOrbit - targetPosition));
+            const float worldH = 2.0f * dist * std::tan(glm::radians(fov) * 0.5f);
+            const float scale = worldH / std::max(1.0f, viewportHeight);
+            const glm::vec3 delta = -right * (dx * scale) + up * (dy * scale);
+            targetOrbit += delta;
+            if(!orbitMode) targetPosition += delta;
+        }
+
+        void zoom(float wheelY) {
+            ensureTargets();
+            if(orbitMode) {
+                targetDistance = std::clamp(targetDistance * std::pow(0.84f, wheelY), 0.15f, 150.0f);
+            }
+            else {
+                const float step = std::max(0.25f, glm::length(targetOrbit - targetPosition) * 0.14f);
+                targetPosition += front * (wheelY * step);
+            }
+        }
+
+        void move(const glm::vec3& delta) {
+            ensureTargets();
+            if(orbitMode) {
+                targetOrbit += delta;
+            }
+            else {
+                targetPosition += delta;
+                targetOrbit += delta;
+            }
+        }
+
+        void resetView() {
+            ensureTargets();
+            targetYaw = homeYaw;
+            targetPitch = homePitch;
+            targetDistance = homeDistance;
+            targetOrbit = homeOrbit;
+            if(!orbitMode) {
+                const glm::vec3 f = glm::normalize(glm::vec3(
+                    std::cos(glm::radians(homeYaw)) * std::cos(glm::radians(homePitch)),
+                    std::sin(glm::radians(homePitch)),
+                    std::sin(glm::radians(homeYaw)) * std::cos(glm::radians(homePitch))));
+                targetPosition = homeOrbit - f * homeDistance;
+            }
+        }
+
         void setOrbitMode(bool enable) {
+            ensureTargets();
             if(enable == orbitMode) return;
             orbitMode = enable;
             if(orbitMode) {
-                orbitDistance = std::max(0.5f, glm::length(orbitTarget - position));
-                const glm::vec3 dir = glm::normalize(orbitTarget - position);
-                pitch = glm::degrees(std::asin(std::clamp(dir.y, -0.999f, 0.999f)));
-                yaw = glm::degrees(std::atan2(dir.z, dir.x));
-                updateCameraVectors();
+                orbitDistance = targetDistance = std::max(0.5f, glm::length(targetOrbit - position));
+                orbitTarget = targetOrbit = position + front * orbitDistance;
+            }
+            else {
+                targetPosition = position;
+            }
+        }
+
+        void tick(float dt) {
+            ensureTargets();
+            const float alpha = 1.0f - std::exp(-18.0f * std::clamp(dt, 0.0f, 0.1f));
+            yaw += (targetYaw - yaw) * alpha;
+            pitch += (targetPitch - pitch) * alpha;
+            orbitDistance += (targetDistance - orbitDistance) * alpha;
+            orbitTarget += (targetOrbit - orbitTarget) * alpha;
+            computeBasis();
+            if(orbitMode) {
+                position = orbitTarget - front * orbitDistance;
+                targetPosition = position;
+            }
+            else {
+                position += (targetPosition - position) * alpha;
             }
         }
     };

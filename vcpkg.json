@@ -1,6 +1,6 @@
 {
   "name": "vulkan-pbr-renderer",
-  "version-string": "1.1.0",
+  "version-string": "1.4.0",
   "builtin-baseline": "9e593bb18ea69cc5095e012465dcd675a822ed0d",
   "dependencies": [
     {
@@ -12,7 +12,14 @@
     "glm",
     "vulkan-memory-allocator",
     "stb",
-    "cgltf"
+    "cgltf",
+    {
+      "name": "imgui",
+      "features": [
+        "sdl3-binding",
+        "vulkan-binding"
+      ]
+    }
   ],
   "features": {
     "build-tools": {

@@ -5,8 +5,10 @@
 #include <glm/glm.hpp>
 #include <vector>
 #include "core/options.h"
+#include "renderer/debug_ui.h"
 #include "renderer/environment.h"
 #include "renderer/gpu_timer.h"
+#include "renderer/render_graph.h"
 
 #include "renderer/swapchain.h"
 #include "renderer/vulkancontext.h"
@@ -19,12 +21,14 @@ namespace vpbr {
 
     class Renderer {
     public:
-        void init(VulkanContext& ctx, Swapchain& swapchain, Scene& scene, const Options& options);
+        void init(VulkanContext& ctx, Swapchain& swapchain, Scene& scene,
+                  const Options& options, SDL_Window* window = nullptr);
         void cleanup(VulkanContext& ctx);
         void recreateSwapchain(VulkanContext& ctx, Swapchain& swapchain,
                                uint32_t width, uint32_t height);
         void update(Scene& scene, float deltaTime);
-        bool drawFrame(VulkanContext& ctx, Swapchain& swapchain, Scene& scene, const std::filesystem::path* capture = nullptr);
+        bool drawFrame(VulkanContext& ctx, Swapchain& swapchain, Scene& scene,
+                       const std::filesystem::path* capture = nullptr);
         bool needsResize() const { return framebufferResized; }
         unsigned visibleMeshes() const { return visibleCount; }
         const char* viewName() const;
@@ -91,7 +95,9 @@ namespace vpbr {
         std::vector<Buffer> cameraUBOs;
         std::vector<Buffer> lightsUBOs;
 
-        // Default textures & environment
+        // Default textures, environment & graph
+        RenderGraph renderGraph;
+        DebugUI debugUI;
         GpuTimer gpuTimer;
         uint32_t shadowSize = 2048;
         Environment environment;
@@ -121,6 +127,7 @@ namespace vpbr {
         float exposureStops = 0.0f;
         bool shadowsEnabled = true;
         bool encodeSrgb = false;
+        float lastDeltaTime = 0.0f;
         glm::mat4 cachedView{1.0f};
         glm::mat4 cachedViewProj{1.0f};
     };

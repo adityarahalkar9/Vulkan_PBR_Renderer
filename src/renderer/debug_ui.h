@@ -1,0 +1,51 @@
+#pragma once
+
+#include <vulkan/vulkan.h>
+#include <SDL3/SDL.h>
+
+namespace vpbr {
+
+    class VulkanContext;
+    class Swapchain;
+    class Scene;
+    struct GpuTimer;
+
+    struct DebugUIState {
+        int* debugView = nullptr;
+        int* toneMapper = nullptr;
+        float* exposureStops = nullptr;
+        bool* shadowsEnabled = nullptr;
+        unsigned visibleMeshes = 0;
+        unsigned totalMeshes = 0;
+        float frameDt = 0.0f;
+    };
+
+    class DebugUI {
+    public:
+        void init(VulkanContext& ctx, Swapchain& swapchain, SDL_Window* window);
+        void cleanup(VkDevice device);
+        void recreate(VulkanContext& ctx, Swapchain& swapchain);
+
+        bool handleEvent(const SDL_Event& event);
+        bool wantsMouse() const;
+        bool wantsKeyboard() const;
+
+        void beginFrame();
+        void drawInspector(const VulkanContext& ctx, const GpuTimer& timer,
+                           Scene& scene, DebugUIState& state);
+        void render(VkCommandBuffer cmd, VkImageView targetView, VkExtent2D extent);
+
+        bool isInitialized() const { return initialized; }
+        bool isVisible() const { return visible; }
+        void toggleVisible() { visible = !visible; }
+
+    private:
+        void initVulkanBackend(VulkanContext& ctx, Swapchain& swapchain);
+
+        bool initialized = false;
+        bool vulkanInitialized = false;
+        bool visible = true;
+        VkFormat colorFormat = VK_FORMAT_UNDEFINED;
+    };
+
+} // namespace vpbr

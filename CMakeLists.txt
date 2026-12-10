@@ -5,6 +5,7 @@ find_package(Vulkan 1.4 REQUIRED)
 find_package(SDL3 CONFIG REQUIRED)
 find_package(glm CONFIG REQUIRED)
 find_package(VulkanMemoryAllocator 3.2 CONFIG REQUIRED)
+find_package(imgui CONFIG REQUIRED)
 find_path(STB_INCLUDE_DIR stb_image.h PATH_SUFFIXES stb REQUIRED)
 find_path(CGLTF_INCLUDE_DIR cgltf.h PATH_SUFFIXES cgltf REQUIRED)
 find_program(GLSLANG_VALIDATOR NAMES glslangValidator glslang
@@ -18,9 +19,11 @@ add_executable(VulkanPBR
     src/memory/buffer.cpp
     src/memory/image.cpp
     src/renderer/capture.cpp
+    src/renderer/debug_ui.cpp
     src/renderer/environment.cpp
     src/renderer/gpu_timer.cpp
     src/renderer/mesh_loader.cpp
+    src/renderer/render_graph.cpp
     src/renderer/renderer.cpp
     src/renderer/swapchain.cpp
     src/renderer/texture_loader.cpp
@@ -33,7 +36,7 @@ target_compile_definitions(VulkanPBR PRIVATE GLM_FORCE_DEPTH_ZERO_TO_ONE NOMINMA
 target_compile_options(VulkanPBR PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/Zc:preprocessor>)
 target_include_directories(VulkanPBR PRIVATE src)
 target_include_directories(VulkanPBR SYSTEM PRIVATE "${STB_INCLUDE_DIR}" "${CGLTF_INCLUDE_DIR}")
-target_link_libraries(VulkanPBR PRIVATE Vulkan::Vulkan SDL3::SDL3 glm::glm GPUOpen::VulkanMemoryAllocator)
+target_link_libraries(VulkanPBR PRIVATE Vulkan::Vulkan SDL3::SDL3 glm::glm GPUOpen::VulkanMemoryAllocator imgui::imgui)
 
 # Keep each configuration self-contained and make shader-only edits rebuild the runtime files.
 set(runtime_dir "${CMAKE_BINARY_DIR}/bin/$<CONFIG>")
@@ -66,11 +69,11 @@ add_dependencies(VulkanPBR compile_shaders)
 
 include(CTest)
 if(BUILD_TESTING)
-    add_executable(renderer_tests tests/renderer_tests.cpp src/core/options.cpp)
+    add_executable(renderer_tests tests/renderer_tests.cpp src/core/options.cpp src/renderer/render_graph.cpp src/renderer/gpu_timer.cpp)
     target_compile_features(renderer_tests PRIVATE cxx_std_20)
     target_compile_definitions(renderer_tests PRIVATE GLM_FORCE_DEPTH_ZERO_TO_ONE)
     target_include_directories(renderer_tests PRIVATE src)
-    target_link_libraries(renderer_tests PRIVATE glm::glm)
+    target_link_libraries(renderer_tests PRIVATE glm::glm Vulkan::Vulkan GPUOpen::VulkanMemoryAllocator SDL3::SDL3)
     add_test(NAME renderer_core COMMAND renderer_tests)
     add_test(NAME renderer_help COMMAND VulkanPBR --help)
     option(VPBR_RENDER_TESTS "Run Vulkan rendering tests (display or SDL offscreen driver required)" OFF)

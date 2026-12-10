@@ -16,29 +16,6 @@
 namespace vpbr {
 
     namespace {
-        void barrierImage(VkCommandBuffer cmd, VkImage image,
-                          VkPipelineStageFlags2 srcStage, VkAccessFlags2 srcAccess,
-                          VkPipelineStageFlags2 dstStage, VkAccessFlags2 dstAccess,
-                          VkImageLayout oldLayout, VkImageLayout newLayout,
-                          VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT) {
-            VkImageMemoryBarrier2 barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
-            barrier.srcStageMask = srcStage;
-            barrier.srcAccessMask = srcAccess;
-            barrier.dstStageMask = dstStage;
-            barrier.dstAccessMask = dstAccess;
-            barrier.oldLayout = oldLayout;
-            barrier.newLayout = newLayout;
-            barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            barrier.image = image;
-            barrier.subresourceRange = {aspect, 0, 1, 0, 1};
-
-            VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-            dep.imageMemoryBarrierCount = 1;
-            dep.pImageMemoryBarriers = &barrier;
-            vkCmdPipelineBarrier2(cmd, &dep);
-        }
-
         // Vulkan 1.4 maintenance5 inline shader module info (no vkCreateShaderModule needed)
         VkShaderModuleCreateInfo inlineShaderModule(const std::vector<uint32_t>& code) {
             VkShaderModuleCreateInfo info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
@@ -50,7 +27,7 @@ namespace vpbr {
 
     // ═════════════════ INIT / CLEANUP ═════════════════
 
-    void Renderer::init(VulkanContext& ctx, Swapchain& swapchain, Scene& scene, const Options& options) {
+    void Renderer::init(VulkanContext& ctx, Swapchain& swapchain, Scene& scene, const Options& options, SDL_Window* window) {
         LOG_INFO("Initializing renderer...");
 
         shadowSize = options.shadowSize;
@@ -78,12 +55,14 @@ namespace vpbr {
         createCommandBuffers(ctx);
         createSyncObjects(ctx);
         createPresentSemaphores(ctx, swapchain.images.size());
+        debugUI.init(ctx, swapchain, window);
 
         LOG_INFO("Renderer initialized.");
     }
 
     void Renderer::cleanup(VulkanContext& ctx) {
         ctx.waitIdle();
+        debugUI.cleanup(ctx.device);
 
         for(auto semaphore : imageAvailableSemaphores) vkDestroySemaphore(ctx.device, semaphore, nullptr);
         for(auto semaphore : renderFinishedSemaphores) vkDestroySemaphore(ctx.device, semaphore, nullptr);
@@ -192,6 +171,7 @@ namespace vpbr {
         }
 
         createPresentSemaphores(ctx, swapchain.images.size());
+        debugUI.recreate(ctx, swapchain);
         framebufferResized = false;
     }
 
@@ -202,18 +182,23 @@ namespace vpbr {
     }
 
     void Renderer::handleInput(const SDL_Event& event, Camera& camera) {
+        debugUI.handleEvent(event);
         switch(event.type) {
             case SDL_EVENT_KEY_DOWN:
             case SDL_EVENT_KEY_UP:
                 {
                     bool down = (event.type == SDL_EVENT_KEY_DOWN);
+                    if(down && debugUI.wantsKeyboard()) break;
                     keys[event.key.scancode] = down;
                     if(down && !event.key.repeat) {
                         switch(event.key.scancode) {
                             case SDL_SCANCODE_F1: debugView = (debugView + 1) % static_cast<int>(views.size()); break;
                             case SDL_SCANCODE_F2: shadowsEnabled = !shadowsEnabled; break;
                             case SDL_SCANCODE_F3: toneMapper = (toneMapper + 1) % 3; break;
+                            case SDL_SCANCODE_F4: debugUI.toggleVisible(); break;
                             case SDL_SCANCODE_TAB: camera.setOrbitMode(!camera.orbitMode); break;
+                            case SDL_SCANCODE_F:
+                            case SDL_SCANCODE_HOME: camera.resetView(); break;
                             case SDL_SCANCODE_LEFTBRACKET: exposureStops = std::max(-8.0f, exposureStops - 0.5f); break;
                             case SDL_SCANCODE_RIGHTBRACKET: exposureStops = std::min(8.0f, exposureStops + 0.5f); break;
                             default: break;
@@ -223,35 +208,41 @@ namespace vpbr {
                 }
 
             case SDL_EVENT_MOUSE_BUTTON_DOWN:
-                if(event.button.button == SDL_BUTTON_LEFT) mouseCaptured = true;
-                if(event.button.button == SDL_BUTTON_MIDDLE || event.button.button == SDL_BUTTON_RIGHT)
-                    panCaptured = true;
+                if(debugUI.wantsMouse()) break;
+                {
+                    const bool shift = keys[SDL_SCANCODE_LSHIFT] || keys[SDL_SCANCODE_RSHIFT];
+                    if(event.button.button == SDL_BUTTON_RIGHT || (event.button.button == SDL_BUTTON_MIDDLE && shift)) {
+                        panCaptured = true;
+                    }
+                    else if(event.button.button == SDL_BUTTON_LEFT || event.button.button == SDL_BUTTON_MIDDLE) {
+                        mouseCaptured = true;
+                    }
+                }
                 break;
 
             case SDL_EVENT_MOUSE_BUTTON_UP:
-                if(event.button.button == SDL_BUTTON_LEFT) mouseCaptured = false;
-                if(event.button.button == SDL_BUTTON_MIDDLE || event.button.button == SDL_BUTTON_RIGHT)
+                if(event.button.button == SDL_BUTTON_LEFT || event.button.button == SDL_BUTTON_MIDDLE)
+                    mouseCaptured = false;
+                if(event.button.button == SDL_BUTTON_RIGHT || event.button.button == SDL_BUTTON_MIDDLE)
                     panCaptured = false;
                 break;
 
             case SDL_EVENT_MOUSE_MOTION:
-                if(mouseCaptured) {
-                    camera.yaw += event.motion.xrel * camera.mouseSensitivity;
-                    camera.pitch -= event.motion.yrel * camera.mouseSensitivity;
-                    camera.pitch = std::clamp(camera.pitch, -89.0f, 89.0f);
-                    camera.updateCameraVectors();
-                } else if(panCaptured && camera.orbitMode) {
-                    const float panScale = camera.orbitDistance * 0.002f;
-                    camera.orbitTarget -= camera.right * (event.motion.xrel * panScale);
-                    camera.orbitTarget += camera.up * (event.motion.yrel * panScale);
-                    camera.updateCameraVectors();
+                if(panCaptured) {
+                    const float vpH = hdrImage.height > 0 ? static_cast<float>(hdrImage.height) : 720.0f;
+                    camera.pan(event.motion.xrel, event.motion.yrel, vpH);
+                }
+                else if(mouseCaptured) {
+                    camera.orbit(event.motion.xrel, event.motion.yrel);
                 }
                 break;
 
             case SDL_EVENT_MOUSE_WHEEL:
-                if(camera.orbitMode) {
-                    camera.orbitDistance = std::clamp(camera.orbitDistance * std::pow(0.9f, event.wheel.y), 0.3f, 100.0f);
-                    camera.updateCameraVectors();
+                if(debugUI.wantsMouse()) break;
+                {
+                    float wheelY = event.wheel.y;
+                    if(event.wheel.direction == SDL_MOUSEWHEEL_FLIPPED) wheelY = -wheelY;
+                    camera.zoom(wheelY);
                 }
                 break;
 
@@ -267,25 +258,19 @@ namespace vpbr {
     }
 
     void Renderer::update(Scene& scene, float dt) {
-        float speed = scene.camera.movementSpeed * std::min(dt, 0.1f);
-
-        if(scene.camera.orbitMode) {
-            if(keys[SDL_SCANCODE_W]) scene.camera.orbitTarget += scene.camera.front * speed;
-            if(keys[SDL_SCANCODE_S]) scene.camera.orbitTarget -= scene.camera.front * speed;
-            if(keys[SDL_SCANCODE_A]) scene.camera.orbitTarget -= scene.camera.right * speed;
-            if(keys[SDL_SCANCODE_D]) scene.camera.orbitTarget += scene.camera.right * speed;
-            if(keys[SDL_SCANCODE_SPACE]) scene.camera.orbitTarget += scene.camera.worldUp * speed;
-            if(keys[SDL_SCANCODE_LSHIFT]) scene.camera.orbitTarget -= scene.camera.worldUp * speed;
-        } else {
-            if(keys[SDL_SCANCODE_W]) scene.camera.position += scene.camera.front * speed;
-            if(keys[SDL_SCANCODE_S]) scene.camera.position -= scene.camera.front * speed;
-            if(keys[SDL_SCANCODE_A]) scene.camera.position -= scene.camera.right * speed;
-            if(keys[SDL_SCANCODE_D]) scene.camera.position += scene.camera.right * speed;
-            if(keys[SDL_SCANCODE_SPACE]) scene.camera.position += scene.camera.up * speed;
-            if(keys[SDL_SCANCODE_LSHIFT]) scene.camera.position -= scene.camera.up * speed;
+        lastDeltaTime = dt;
+        if(!debugUI.wantsKeyboard()) {
+            const float speed = scene.camera.movementSpeed * std::min(dt, 0.1f);
+            glm::vec3 moveDelta(0.0f);
+            if(keys[SDL_SCANCODE_W]) moveDelta += scene.camera.front * speed;
+            if(keys[SDL_SCANCODE_S]) moveDelta -= scene.camera.front * speed;
+            if(keys[SDL_SCANCODE_A]) moveDelta -= scene.camera.right * speed;
+            if(keys[SDL_SCANCODE_D]) moveDelta += scene.camera.right * speed;
+            if(keys[SDL_SCANCODE_SPACE]) moveDelta += scene.camera.worldUp * speed;
+            if(keys[SDL_SCANCODE_LSHIFT]) moveDelta -= scene.camera.worldUp * speed;
+            if(moveDelta != glm::vec3(0.0f)) scene.camera.move(moveDelta);
         }
-
-        scene.camera.updateCameraVectors();
+        scene.camera.tick(dt);
     }
 
     // ═════════════════ DRAW FRAME ═════════════════
@@ -326,14 +311,110 @@ namespace vpbr {
         beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
         VK_CHECK(vkBeginCommandBuffer(cmd, &beginInfo), "");
 
-        gpuTimer.start(cmd, currentFrame);
-        if(shadowsEnabled) {
-            recordShadowPass(cmd, scene);
+        const bool renderUI = debugUI.isInitialized() && debugUI.isVisible() && !capture;
+        if(renderUI) {
+            debugUI.beginFrame();
+            DebugUIState uiState{};
+            uiState.debugView = &debugView;
+            uiState.toneMapper = &toneMapper;
+            uiState.exposureStops = &exposureStops;
+            uiState.shadowsEnabled = &shadowsEnabled;
+            uiState.visibleMeshes = visibleCount;
+            uiState.totalMeshes = static_cast<unsigned>(scene.meshes.size());
+            uiState.frameDt = lastDeltaTime;
+            debugUI.drawInspector(ctx, gpuTimer, scene, uiState);
         }
-        gpuTimer.endShadow(cmd, currentFrame);
-        recordMainPass(cmd, swapchain, scene);
-        recordPostPass(cmd, imageIndex, swapchain);
-        gpuTimer.finish(cmd, currentFrame);
+
+        renderGraph.reset();
+        const auto rgShadow = renderGraph.importImage({
+            "ShadowMap",
+            shadowMapImage.image,
+            shadowMapImage.view,
+            VK_IMAGE_ASPECT_DEPTH_BIT,
+            1, 1,
+            VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+            VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
+        });
+        const auto rgHdr = renderGraph.importImage({
+            "HdrColor",
+            hdrImage.image,
+            hdrImage.view,
+            VK_IMAGE_ASPECT_COLOR_BIT,
+            1, 1,
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+            VK_ACCESS_2_SHADER_SAMPLED_READ_BIT
+        });
+        const auto rgDepth = renderGraph.importImage({
+            "SwapchainDepth",
+            swapchain.depthImage,
+            swapchain.depthImageView,
+            VK_IMAGE_ASPECT_DEPTH_BIT,
+            1, 1,
+            VK_IMAGE_LAYOUT_UNDEFINED,
+            VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+            VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
+        });
+        const auto rgSwapchain = renderGraph.importImage({
+            "SwapchainColor",
+            swapchain.images[imageIndex],
+            swapchain.imageViews[imageIndex],
+            VK_IMAGE_ASPECT_COLOR_BIT,
+            1, 1,
+            VK_IMAGE_LAYOUT_UNDEFINED,
+            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            VK_ACCESS_2_NONE,
+            VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            VK_ACCESS_2_NONE
+        });
+
+        if(shadowsEnabled) {
+            renderGraph.addPass(
+                "Shadow",
+                [&](RGPassBuilder& b) {
+                    b.write(rgShadow, RGImageUsage::DepthAttachmentWrite);
+                },
+                [&](VkCommandBuffer c) {
+                    recordShadowPass(c, scene);
+                });
+        }
+
+        renderGraph.addPass(
+            "MainHDR",
+            [&](RGPassBuilder& b) {
+                if(shadowsEnabled) b.read(rgShadow, RGImageUsage::DepthShaderRead);
+                b.write(rgHdr, RGImageUsage::ColorAttachmentWrite);
+                b.write(rgDepth, RGImageUsage::DepthAttachmentWrite);
+            },
+            [&](VkCommandBuffer c) {
+                recordMainPass(c, swapchain, scene);
+            });
+
+        renderGraph.addPass(
+            "PostProcess",
+            [&](RGPassBuilder& b) {
+                b.read(rgHdr, RGImageUsage::FragmentShaderRead);
+                b.write(rgSwapchain, RGImageUsage::ColorAttachmentWrite);
+            },
+            [&](VkCommandBuffer c) {
+                recordPostPass(c, imageIndex, swapchain);
+            });
+
+        if(renderUI) {
+            renderGraph.addPass(
+                "ImGui",
+                [&](RGPassBuilder& b) {
+                    b.write(rgSwapchain, RGImageUsage::ColorAttachmentWrite);
+                },
+                [&](VkCommandBuffer c) {
+                    debugUI.render(c, swapchain.imageViews[imageIndex], swapchain.extent);
+                });
+        }
+
+        renderGraph.compile();
+        renderGraph.execute(cmd, &gpuTimer, currentFrame);
 
         Buffer readback;
         if(capture) {
@@ -1067,15 +1148,6 @@ namespace vpbr {
     // ═════════════════ RECORD COMMANDS ═════════════════
 
     void Renderer::recordShadowPass(VkCommandBuffer cmd, Scene& scene) {
-        barrierImage(cmd, shadowMapImage.image,
-                     VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
-                     VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-                     VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
-                     VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-                     VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
-                     VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                     VK_IMAGE_ASPECT_DEPTH_BIT);
-
         VkRenderingAttachmentInfo depthAtt{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
         depthAtt.imageView = shadowMapImage.view;
         depthAtt.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
@@ -1146,35 +1218,9 @@ namespace vpbr {
 
         vkCmdEndRendering(cmd);
 
-        barrierImage(cmd, shadowMapImage.image,
-                     VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
-                     VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-                     VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-                     VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-                     VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                     VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
-                     VK_IMAGE_ASPECT_DEPTH_BIT);
     }
 
     void Renderer::recordMainPass(VkCommandBuffer cmd, Swapchain& swapchain, Scene& scene) {
-        barrierImage(cmd, hdrImage.image,
-                     VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-                     VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-                     VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                     VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT,
-                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                     VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                     VK_IMAGE_ASPECT_COLOR_BIT);
-
-        barrierImage(cmd, swapchain.depthImage,
-                     VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
-                     VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-                     VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
-                     VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-                     VK_IMAGE_LAYOUT_UNDEFINED,
-                     VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                     VK_IMAGE_ASPECT_DEPTH_BIT);
-
         VkRenderingAttachmentInfo colorAtt{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
         colorAtt.imageView = hdrImage.view;
         colorAtt.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
@@ -1298,26 +1344,9 @@ namespace vpbr {
 
         vkCmdEndRendering(cmd);
 
-        barrierImage(cmd, hdrImage.image,
-                     VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                     VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-                     VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-                     VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-                     VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                     VK_IMAGE_ASPECT_COLOR_BIT);
     }
 
     void Renderer::recordPostPass(VkCommandBuffer cmd, uint32_t imageIdx, Swapchain& swapchain) {
-        barrierImage(cmd, swapchain.images[imageIdx],
-                     VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                     VK_ACCESS_2_NONE,
-                     VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                     VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-                     VK_IMAGE_LAYOUT_UNDEFINED,
-                     VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                     VK_IMAGE_ASPECT_COLOR_BIT);
-
         VkRenderingAttachmentInfo colorAtt{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
         colorAtt.imageView = swapchain.imageViews[imageIdx];
         colorAtt.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
@@ -1358,14 +1387,6 @@ namespace vpbr {
 
         vkCmdEndRendering(cmd);
 
-        barrierImage(cmd, swapchain.images[imageIdx],
-                     VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                     VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-                     VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                     VK_ACCESS_2_NONE,
-                     VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                     VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-                     VK_IMAGE_ASPECT_COLOR_BIT);
     }
 
 } // namespace vpbr
