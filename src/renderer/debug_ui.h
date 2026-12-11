@@ -12,6 +12,7 @@ namespace vpbr {
     struct GpuTimer;
     struct PostProcessSettings;
     struct RayTracingSettings;
+    struct MeshletSettings;
 
     struct DebugUIState {
         int* debugView = nullptr;
@@ -36,6 +37,14 @@ namespace vpbr {
         bool rtSupported = false;
         uint32_t rtBlasCount = 0;
         uint32_t rtTlasInstances = 0;
+        // Phase 6: Mesh Shaders (VK_EXT_mesh_shader) controls
+        MeshletSettings* meshletSettings = nullptr;
+        bool meshShaderSupported = false;
+        uint32_t uniqueMeshlets = 0;
+        uint32_t totalMeshletDraws = 0;
+        uint32_t meshletsVisible = 0;
+        uint32_t meshletsCulledFrustum = 0;
+        uint32_t meshletsCulledCone = 0;
 
         unsigned visibleMeshes = 0;
         unsigned totalMeshes = 0;

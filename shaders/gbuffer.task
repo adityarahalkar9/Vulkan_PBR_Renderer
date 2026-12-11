@@ -1,0 +1,141 @@
+#version 460
+#extension GL_EXT_mesh_shader : require
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform CameraUBO {
+    mat4 view;
+    mat4 proj;
+    mat4 viewProj;
+    mat4 invViewProj;
+    vec4 cameraPos;
+    float exposure;
+    int debugView;
+    int shadowsEnabled;
+    int encodeSrgb;
+    int toneMapper;
+} camera;
+
+layout(set = 2, binding = 0) uniform MeshletCullUBO {
+    vec4 frustumPlanes[6];
+} cull;
+
+struct GpuMeshlet {
+    vec4 boundingSphere;
+    vec4 coneAxisCutoff;
+    uint vertexOffset;
+    uint triangleOffset;
+    uint vertexCount;
+    uint triangleCount;
+};
+
+layout(std430, set = 2, binding = 2) readonly buffer MeshletBuffer {
+    GpuMeshlet meshlets[];
+};
+
+struct GpuMeshletDraw {
+    uint instanceIndex;
+    uint meshletIndex;
+    uint bucket;
+    uint flags;
+};
+
+layout(std430, set = 2, binding = 5) readonly buffer MeshletDrawBuffer {
+    GpuMeshletDraw meshletDraws[];
+};
+
+layout(std430, set = 2, binding = 6) buffer MeshletStatsBuffer {
+    uint visibleMeshlets;
+    uint culledFrustum;
+    uint culledCone;
+    uint _pad;
+} stats;
+
+struct GpuInstance {
+    mat4 model;
+    mat4 normalMatrix;
+    vec4 boundingSphere;
+    uint firstIndex;
+    uint indexCount;
+    int vertexOffset;
+    uint materialIndex;
+    uint bucket;
+    uint flags;
+    uint _pad0;
+    uint _pad1;
+};
+
+layout(std430, set = 3, binding = 0) readonly buffer InstanceBuffer {
+    GpuInstance instances[];
+};
+
+layout(push_constant) uniform MeshletPush {
+    uint drawCount;
+    uint bucket;
+    uint visualizeMeshlets;
+    uint flags; // bit 0 = frustumCull, bit 1 = coneCull
+} pc;
+
+struct TaskPayload {
+    uint drawIndices[32];
+};
+taskPayloadSharedEXT TaskPayload payload;
+
+shared uint sVisibleCount;
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    if(lid == 0u) sVisibleCount = 0u;
+    barrier();
+
+    uint drawIdx = gl_WorkGroupID.x * 32u + lid;
+    bool visible = false;
+
+    if(drawIdx < pc.drawCount) {
+        GpuMeshletDraw d = meshletDraws[drawIdx];
+        if(d.bucket == pc.bucket) {
+            GpuInstance inst = instances[d.instanceIndex];
+            GpuMeshlet m = meshlets[d.meshletIndex];
+
+            vec3 worldCenter = (inst.model * vec4(m.boundingSphere.xyz, 1.0)).xyz;
+            float sx = length(inst.model[0].xyz);
+            float sy = length(inst.model[1].xyz);
+            float sz = length(inst.model[2].xyz);
+            float worldRadius = m.boundingSphere.w * max(sx, max(sy, sz));
+
+            visible = true;
+
+            // 1. Per-meshlet frustum culling
+            if((pc.flags & 1u) != 0u) {
+                for(int i = 0; i < 6; ++i) {
+                    if(dot(cull.frustumPlanes[i].xyz, worldCenter) + cull.frustumPlanes[i].w < -worldRadius) {
+                        visible = false;
+                        atomicAdd(stats.culledFrustum, 1u);
+                        break;
+                    }
+                }
+            }
+
+            // 2. Per-meshlet backface normal-cone culling (skipped for double-sided materials)
+            if(visible && (pc.flags & 2u) != 0u && (d.flags & 1u) == 0u && m.coneAxisCutoff.w < 1.5) {
+                vec3 worldAxis = normalize(mat3(inst.normalMatrix) * m.coneAxisCutoff.xyz);
+                vec3 camToCenter = worldCenter - camera.cameraPos.xyz;
+                float dist = length(camToCenter);
+                if(dot(camToCenter, worldAxis) >= m.coneAxisCutoff.w * dist + worldRadius) {
+                    visible = false;
+                    atomicAdd(stats.culledCone, 1u);
+                }
+            }
+
+            if(visible) {
+                uint slot = atomicAdd(sVisibleCount, 1u);
+                payload.drawIndices[slot] = drawIdx;
+                atomicAdd(stats.visibleMeshlets, 1u);
+            }
+        }
+    }
+
+    memoryBarrierShared();
+    barrier();
+    EmitMeshTasksEXT(sVisibleCount, 1u, 1u);
+}

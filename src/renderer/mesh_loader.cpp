@@ -137,7 +137,8 @@ namespace vpbr {
             throw std::invalid_argument("Invalid mesh size");
 
         VkBufferUsageFlags extraUsage = VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
-                                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+                                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                                        VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
         if(ctx.rayTracingEnabled) {
             extraUsage |= VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
         }
@@ -173,6 +174,9 @@ namespace vpbr {
         if(ctx.rayTracingEnabled) {
             ready.dstStageMask |= VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
             ready.dstAccessMask |= VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR;
+        }
+        if(ctx.meshShaderEnabled) {
+            ready.dstStageMask |= VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT | VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT;
         }
         VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
         dep.memoryBarrierCount = 1;

@@ -208,7 +208,7 @@ namespace vpbr {
                !feat12.descriptorBindingSampledImageUpdateAfterBind || !feat12.runtimeDescriptorArray ||
                !feat12.shaderSampledImageArrayNonUniformIndexing || !feat12.bufferDeviceAddress ||
                !feat12.drawIndirectCount) continue;
-            if(!feat13.dynamicRendering || !feat13.synchronization2 || !feat13.shaderDemoteToHelperInvocation) continue;
+            if(!feat13.dynamicRendering || !feat13.synchronization2 || !feat13.shaderDemoteToHelperInvocation || !feat13.maintenance4) continue;
             if(!feat14.pushDescriptor || !feat14.maintenance5 || !feat14.dynamicRenderingLocalRead) continue;
 
             uint32_t qFamilyCount = 0;
@@ -397,6 +397,7 @@ namespace vpbr {
         feat13.dynamicRendering = VK_TRUE;
         feat13.synchronization2 = VK_TRUE;
         feat13.shaderDemoteToHelperInvocation = VK_TRUE;
+        feat13.maintenance4 = VK_TRUE;
 
         VkPhysicalDeviceVulkan12Features feat12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
         feat12.pNext = &feat13;
@@ -414,13 +415,14 @@ namespace vpbr {
         VK_CHECK(vkEnumerateDeviceExtensionProperties(physicalDevice, nullptr, &extensionCount, nullptr), "Device extensions");
         std::vector<VkExtensionProperties> available(extensionCount);
         VK_CHECK(vkEnumerateDeviceExtensionProperties(physicalDevice, nullptr, &extensionCount, available.data()), "Device extensions");
-        bool hasASExt = false, hasRQExt = false, hasDefHostExt = false;
+        bool hasASExt = false, hasRQExt = false, hasDefHostExt = false, hasMeshShaderExt = false;
         for(const auto& ext : available) {
             if(std::strcmp(ext.extensionName, "VK_KHR_portability_subset") == 0)
                 deviceExtensions.push_back("VK_KHR_portability_subset");
             if(std::strcmp(ext.extensionName, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) == 0) hasASExt = true;
             if(std::strcmp(ext.extensionName, VK_KHR_RAY_QUERY_EXTENSION_NAME) == 0) hasRQExt = true;
             if(std::strcmp(ext.extensionName, VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME) == 0) hasDefHostExt = true;
+            if(std::strcmp(ext.extensionName, VK_EXT_MESH_SHADER_EXTENSION_NAME) == 0) hasMeshShaderExt = true;
         }
 
         VkPhysicalDeviceAccelerationStructureFeaturesKHR supportedAS{
@@ -436,6 +438,8 @@ namespace vpbr {
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR
         };
 
+        void** pNextTail = &feat14.pNext;
+
         rayTracingEnabled = false;
         if(hasASExt && hasRQExt && hasDefHostExt) {
             supportedAS.pNext = &supportedRQ;
@@ -450,7 +454,8 @@ namespace vpbr {
                 enableAS.accelerationStructure = VK_TRUE;
                 enableRQ.rayQuery = VK_TRUE;
                 enableAS.pNext = &enableRQ;
-                feat14.pNext = &enableAS;
+                *pNextTail = &enableAS;
+                pNextTail = &enableRQ.pNext;
 
                 VkPhysicalDeviceAccelerationStructurePropertiesKHR asProps{
                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR
@@ -459,6 +464,27 @@ namespace vpbr {
                 asProps2.pNext = &asProps;
                 vkGetPhysicalDeviceProperties2(physicalDevice, &asProps2);
                 asScratchAlignment = std::max<uint32_t>(256u, asProps.minAccelerationStructureScratchOffsetAlignment);
+            }
+        }
+
+        VkPhysicalDeviceMeshShaderFeaturesEXT supportedMesh{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT
+        };
+        VkPhysicalDeviceMeshShaderFeaturesEXT enableMesh{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT
+        };
+        meshShaderEnabled = false;
+        if(hasMeshShaderExt) {
+            VkPhysicalDeviceFeatures2 msFeat2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+            msFeat2.pNext = &supportedMesh;
+            vkGetPhysicalDeviceFeatures2(physicalDevice, &msFeat2);
+            if(supportedMesh.taskShader && supportedMesh.meshShader) {
+                meshShaderEnabled = true;
+                deviceExtensions.push_back(VK_EXT_MESH_SHADER_EXTENSION_NAME);
+                enableMesh.taskShader = VK_TRUE;
+                enableMesh.meshShader = VK_TRUE;
+                *pNextTail = &enableMesh;
+                pNextTail = &enableMesh.pNext;
             }
         }
 
@@ -495,11 +521,20 @@ namespace vpbr {
             }
         }
 
-        LOG_INFO("Vulkan 1.4 device created (GQ:%u PQ:%u TQ:%u, aniso:%.0fx, pushDesc:on, localRead:on, hostImgCopy:%s, bindless:%u, indirectCount:%s, rt:%s)",
+        if(meshShaderEnabled) {
+            vkCmdDrawMeshTasksEXT = reinterpret_cast<PFN_vkCmdDrawMeshTasksEXT>(
+                vkGetDeviceProcAddr(device, "vkCmdDrawMeshTasksEXT"));
+            if(!vkCmdDrawMeshTasksEXT) {
+                meshShaderEnabled = false;
+            }
+        }
+
+        LOG_INFO("Vulkan 1.4 device created (GQ:%u PQ:%u TQ:%u, aniso:%.0fx, pushDesc:on, localRead:on, hostImgCopy:%s, bindless:%u, indirectCount:%s, rt:%s, meshShader:%s)",
                  graphicsQueueFamily, presentQueueFamily, transferQueueFamily,
                  maxAnisotropy, hostImageCopyEnabled ? "on" : "off",
                  maxBindlessTextures, indirectCountEnabled ? "on" : "off",
-                 rayTracingEnabled ? "on" : "off");
+                 rayTracingEnabled ? "on" : "off",
+                 meshShaderEnabled ? "on" : "off");
     }
 
     void VulkanContext::createCommandPools() {

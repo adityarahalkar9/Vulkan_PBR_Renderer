@@ -1,6 +1,7 @@
 #include "renderer/debug_ui.h"
 #include "renderer/gpu_timer.h"
 #include "renderer/post_process.h"
+#include "renderer/meshlet.h"
 #include "renderer/ray_tracing.h"
 #include "renderer/swapchain.h"
 #include "renderer/vulkancontext.h"
@@ -151,7 +152,24 @@ namespace vpbr {
             }
 
             ImGui::Separator();
-            if(ImGui::CollapsingHeader("Phase 5: Hardware Ray Tracing (VK_KHR_ray_query)", ImGuiTreeNodeFlags_DefaultOpen)) {
+            if(ImGui::CollapsingHeader("Phase 6: Mesh Shaders (VK_EXT_mesh_shader)", ImGuiTreeNodeFlags_DefaultOpen)) {
+                if(!state.meshShaderSupported) {
+                    ImGui::TextDisabled("Mesh shaders not supported on this GPU (indirect VS fallback)");
+                } else if(auto* ms = state.meshletSettings) {
+                    ImGui::Text("Clusters: %u unique | %u instance meshlets", state.uniqueMeshlets, state.totalMeshletDraws);
+                    ImGui::Checkbox("Enable Mesh Shader G-Buffer", &ms->enabled);
+                    if(ms->enabled) {
+                        ImGui::Checkbox("Task Frustum Culling", &ms->frustumCull);
+                        ImGui::Checkbox("Backface Normal-Cone Culling", &ms->coneCull);
+                        ImGui::Checkbox("Visualize Meshlet Clusters", &ms->visualizeMeshlets);
+                        ImGui::Text("Task Output: %u visible | %u frustum | %u cone culled",
+                                    state.meshletsVisible, state.meshletsCulledFrustum, state.meshletsCulledCone);
+                    }
+                }
+            }
+
+            ImGui::Separator();
+            if(ImGui::CollapsingHeader("Phase 5: Hardware Ray Tracing (VK_KHR_ray_query)")) {
                 if(!state.rtSupported) {
                     ImGui::TextDisabled("Hardware RT not supported on this GPU (CSM/IBL fallback)");
                 } else if(auto* rt = state.rtSettings) {

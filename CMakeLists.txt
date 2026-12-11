@@ -28,6 +28,7 @@ add_executable(VulkanPBR
     src/renderer/gpu_timer.cpp
     src/renderer/hiz.cpp
     src/renderer/mesh_loader.cpp
+    src/renderer/meshlet.cpp
     src/renderer/post_process.cpp
     src/renderer/ray_tracing.cpp
     src/renderer/render_graph.cpp
@@ -51,6 +52,7 @@ set_target_properties(VulkanPBR PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${runtime_d
 foreach(shader IN ITEMS
     pbr.vert pbr.frag
     gbuffer.vert gbuffer.frag
+    gbuffer.task gbuffer.mesh gbuffer_mesh.frag
     deferred_lighting.vert deferred_lighting.frag
     shadow.vert shadow.frag
     skybox.vert skybox.frag

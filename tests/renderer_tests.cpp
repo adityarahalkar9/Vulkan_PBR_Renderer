@@ -4,6 +4,7 @@
 #include "renderer/clustered_lighting.h"
 #include "renderer/hiz.h"
 #include "renderer/post_process.h"
+#include "renderer/meshlet.h"
 #include "renderer/ray_tracing.h"
 #include "core/options.h"
 #include "scene/visibility.h"
@@ -235,6 +236,53 @@ int main() {
 
             check(alignDeviceAddress(0x101, 256) == 0x200, "RT scratch align up");
             check(alignDeviceAddress(0x200, 256) == 0x200, "RT scratch already aligned");
+        }
+
+        // Phase 6: Meshlet decomposition, bounds, normal cone, and struct layout checks
+        {
+            static_assert(sizeof(GpuMeshlet) == 48);
+            static_assert(sizeof(GpuMeshletDraw) == 16);
+            static_assert(sizeof(MeshletCullUBO) == 96);
+            static_assert(sizeof(MeshletPushConstant) == 16);
+            static_assert(sizeof(MeshletStats) == 16);
+
+            std::vector<Vertex> gridVerts;
+            std::vector<uint32_t> gridIndices;
+            constexpr uint32_t N = 20;
+            for(uint32_t z = 0; z <= N; ++z) {
+                for(uint32_t x = 0; x <= N; ++x) {
+                    Vertex v{};
+                    v.position = glm::vec3(static_cast<float>(x), 0.0f, static_cast<float>(z));
+                    v.normal = glm::vec3(0.0f, 1.0f, 0.0f);
+                    gridVerts.push_back(v);
+                }
+            }
+            for(uint32_t z = 0; z < N; ++z) {
+                for(uint32_t x = 0; x < N; ++x) {
+                    const uint32_t i0 = z * (N + 1) + x;
+                    const uint32_t i1 = i0 + 1;
+                    const uint32_t i2 = i0 + (N + 1);
+                    const uint32_t i3 = i2 + 1;
+                    gridIndices.insert(gridIndices.end(), {i0, i2, i1, i1, i2, i3});
+                }
+            }
+            MeshAsset asset{};
+            asset.firstIndex = 0;
+            asset.indexCount = static_cast<uint32_t>(gridIndices.size());
+            asset.vertexOffset = 0;
+
+            const MeshletBuildOutput out = buildMeshlets(gridVerts, gridIndices, {asset});
+            check(out.meshlets.size() >= 7, "20x20 grid (800 tris) splits into multiple meshlets");
+            check(out.assetMeshletCount.size() == 1 && out.assetMeshletCount[0] == out.meshlets.size(), "Asset meshlet count matches");
+            uint32_t totalTris = 0;
+            for(const auto& m : out.meshlets) {
+                check(m.vertexCount > 0 && m.vertexCount <= MESHLET_MAX_VERTICES, "Meshlet vertex budget <= 64");
+                check(m.triangleCount > 0 && m.triangleCount <= MESHLET_MAX_TRIANGLES, "Meshlet triangle budget <= 124");
+                check(m.boundingSphere.w > 0.0f && std::isfinite(m.boundingSphere.w), "Meshlet bounding sphere valid");
+                check(m.coneAxisCutoff.w < 0.01f, "Flat grid meshlet has tight normal cone");
+                totalTris += m.triangleCount;
+            }
+            check(totalTris == gridIndices.size() / 3, "All grid triangles preserved in meshlets");
         }
     }
     catch(const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }

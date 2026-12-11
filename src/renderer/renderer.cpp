@@ -54,6 +54,8 @@ namespace vpbr {
         createHdrAndGBufferResources(ctx, swapchain.extent);
         createShadowPipelines(ctx);
         createPipelines(ctx, swapchain);
+        meshletPipeline.init(ctx, globalSetLayout, bindlessHeap.layout(), gpuScene.sceneSetLayout(),
+                             HDR_FORMAT, GBUFFER_FORMAT, swapchain.depthFormat, "shaders");
         createPostPipeline(ctx, swapchain);
         createUniformBuffers(ctx, MAX_FRAMES_IN_FLIGHT);
         createDescriptorPool(ctx, MAX_FRAMES_IN_FLIGHT);
@@ -62,6 +64,7 @@ namespace vpbr {
         createGBufferDescriptorSet(ctx, swapchain);
         gpuScene.uploadScene(ctx, scene, bindlessHeap, defaultWhiteTex, defaultNormalTex);
         rayTracing.buildSceneAS(ctx, scene);
+        meshletPipeline.buildFromScene(ctx, scene);
         createCommandBuffers(ctx);
         createSyncObjects(ctx);
         createPresentSemaphores(ctx, swapchain.images.size());
@@ -70,7 +73,7 @@ namespace vpbr {
             debugUI.init(ctx, swapchain, window);
         }
 
-        LOG_INFO("Renderer initialized (Phase 5 Clustered Deferred + Post Stack + Hardware Ray Tracing).");
+        LOG_INFO("Renderer initialized (Phase 6 Clustered Deferred + Post Stack + Hardware RT + Mesh Shaders).");
     }
 
     void Renderer::cleanup(VulkanContext& ctx) {
@@ -102,6 +105,7 @@ namespace vpbr {
         cameraUBOs.clear();
         lightsUBOs.clear();
 
+        meshletPipeline.cleanup(ctx);
         gpuScene.cleanup(ctx);
         hizPyramid.cleanup(ctx);
         rayTracing.cleanup(ctx);
@@ -179,6 +183,8 @@ namespace vpbr {
             if(pipelineLayout) { vkDestroyPipelineLayout(ctx.device, pipelineLayout, nullptr); pipelineLayout = VK_NULL_HANDLE; }
             if(deferredPipelineLayout) { vkDestroyPipelineLayout(ctx.device, deferredPipelineLayout, nullptr); deferredPipelineLayout = VK_NULL_HANDLE; }
             createPipelines(ctx, swapchain);
+            meshletPipeline.recreatePipelines(ctx, globalSetLayout, bindlessHeap.layout(), gpuScene.sceneSetLayout(),
+                                              HDR_FORMAT, GBUFFER_FORMAT, swapchain.depthFormat, "shaders");
         }
 
         if(swapchain.imageFormat != oldColorFormat) {
@@ -299,6 +305,7 @@ namespace vpbr {
 
         gpuTimer.collect(ctx.device, currentFrame);
         lastCullStats = gpuScene.readStats(ctx.allocator, currentFrame);
+        lastMeshletStats = meshletPipeline.readAndResetStats(ctx.allocator, currentFrame);
         visibleCount = lastCullStats.opaqueDrawn + lastCullStats.maskDrawn;
 
         uint32_t imageIndex;
@@ -328,6 +335,7 @@ namespace vpbr {
         const bool isCapture = (capture != nullptr);
         postProcess.flipTaaHistory();
         updateUniformBuffers(ctx, currentFrame, scene, swapchain.extent, isCapture);
+        meshletPipeline.updateCullUBO(ctx.allocator, currentFrame, cachedViewProj);
         clusteredLighting.updateLights(ctx, currentFrame, scene,
                                        capture ? 0u : static_cast<uint32_t>(std::max(0, dynamicStressLights)),
                                        elapsedTime);
@@ -355,6 +363,13 @@ namespace vpbr {
             uiState.rtSupported = rayTracing.isReady();
             uiState.rtBlasCount = rayTracing.blasCount();
             uiState.rtTlasInstances = rayTracing.tlasInstanceCount();
+            uiState.meshletSettings = &meshletSettings;
+            uiState.meshShaderSupported = meshletPipeline.isReady();
+            uiState.uniqueMeshlets = meshletPipeline.uniqueMeshletCount();
+            uiState.totalMeshletDraws = meshletPipeline.totalMeshletDraws();
+            uiState.meshletsVisible = lastMeshletStats.visibleMeshlets;
+            uiState.meshletsCulledFrustum = lastMeshletStats.culledFrustum;
+            uiState.meshletsCulledCone = lastMeshletStats.culledCone;
             uiState.visibleMeshes = visibleCount;
             uiState.totalMeshes = static_cast<unsigned>(scene.meshes.size());
             uiState.gpuOpaqueDrawn = lastCullStats.opaqueDrawn;
@@ -593,7 +608,7 @@ namespace vpbr {
                 b.write(rgDepth, RGImageUsage::DepthLocalReadAttachment);
             },
             [&](VkCommandBuffer c) {
-                recordMainPass(c, swapchain, scene);
+                recordMainPass(c, ctx, swapchain, scene, isCapture);
             });
 
         renderGraph.addPass("HiZBuild",
@@ -742,7 +757,9 @@ namespace vpbr {
         {
             std::array<VkDescriptorSetLayoutBinding, 2> bindings{};
             bindings[0] = {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1,
-                           VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+                           VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT |
+                               (ctx.meshShaderEnabled ? (VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT) : 0u),
+                           nullptr};
             bindings[1] = {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1,
                            VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
 
@@ -1539,7 +1556,8 @@ namespace vpbr {
         }
     }
 
-    void Renderer::recordMainPass(VkCommandBuffer cmd, Swapchain& swapchain, Scene& scene) {
+    void Renderer::recordMainPass(VkCommandBuffer cmd, const VulkanContext& ctx,
+                                  Swapchain& swapchain, Scene& scene, bool captureMode) {
         std::array<VkRenderingAttachmentInfo, 4> colorAtts{};
         colorAtts[0] = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
         colorAtts[0].imageView = hdrImage.view;
@@ -1594,8 +1612,14 @@ namespace vpbr {
             gpuScene.sceneSet(currentFrame)
         };
 
-        // ─── SUBPASS 1: GPU-Driven Indirect G-Buffer Fill (Opaque + Alpha-Mask) ───
-        if(scene.vertexBuffer.buffer != VK_NULL_HANDLE && scene.indexBuffer.buffer != VK_NULL_HANDLE) {
+        // ─── SUBPASS 1: Mesh-Shader (Phase 6) or GPU-Driven Indirect (Phase 2/3) G-Buffer Fill ───
+        if(meshletPipeline.isReady() && meshletSettings.enabled && !captureMode) {
+            meshletPipeline.recordDraw(cmd, currentFrame,
+                                       globalDescriptorSets[currentFrame],
+                                       bindlessHeap.descriptorSet(),
+                                       gpuScene.sceneSet(currentFrame),
+                                       ctx, meshletSettings);
+        } else if(scene.vertexBuffer.buffer != VK_NULL_HANDLE && scene.indexBuffer.buffer != VK_NULL_HANDLE) {
             VkBuffer vbs[] = {scene.vertexBuffer.buffer};
             VkDeviceSize offsets[] = {0};
             vkCmdBindVertexBuffers(cmd, 0, 1, vbs, offsets);

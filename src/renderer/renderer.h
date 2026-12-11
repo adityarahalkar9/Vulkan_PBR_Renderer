@@ -14,6 +14,7 @@
 #include "renderer/gpu_timer.h"
 #include "renderer/hiz.h"
 #include "renderer/post_process.h"
+#include "renderer/meshlet.h"
 #include "renderer/ray_tracing.h"
 #include "renderer/render_graph.h"
 
@@ -64,7 +65,8 @@ namespace vpbr {
         void updateUniformBuffers(VulkanContext& ctx, uint32_t imageIdx,
                                   Scene& scene, VkExtent2D extent, bool captureMode);
         void recordShadowPass(VkCommandBuffer cmd, Scene& scene);
-        void recordMainPass(VkCommandBuffer cmd, Swapchain& swapchain, Scene& scene);
+        void recordMainPass(VkCommandBuffer cmd, const VulkanContext& ctx,
+                            Swapchain& swapchain, Scene& scene, bool captureMode);
         void recordPostPass(VkCommandBuffer cmd, uint32_t imageIdx, Swapchain& swapchain, bool captureMode, VkImageView activeHdrView);
 
         // Descriptor layouts
@@ -124,6 +126,11 @@ namespace vpbr {
         // Phase 5: Hardware Ray Tracing (VK_KHR_acceleration_structure + VK_KHR_ray_query)
         RayTracingContext rayTracing;
         RayTracingSettings rtSettings{};
+
+        // Phase 6: Mesh Shaders (VK_EXT_mesh_shader)
+        MeshletPipeline meshletPipeline;
+        MeshletSettings meshletSettings{};
+        MeshletStats lastMeshletStats{};
 
         // Offscreen HDR color buffer
         Image hdrImage;

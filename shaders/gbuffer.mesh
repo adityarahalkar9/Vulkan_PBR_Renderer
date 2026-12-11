@@ -1,0 +1,128 @@
+#version 460
+#extension GL_EXT_mesh_shader : require
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+layout(triangles, max_vertices = 64, max_primitives = 124) out;
+
+layout(set = 0, binding = 0) uniform CameraUBO {
+    mat4 view;
+    mat4 proj;
+    mat4 viewProj;
+    mat4 invViewProj;
+    vec4 cameraPos;
+    float exposure;
+    int debugView;
+    int shadowsEnabled;
+    int encodeSrgb;
+    int toneMapper;
+} camera;
+
+layout(std430, set = 2, binding = 1) readonly buffer VertexBuffer {
+    vec4 vertexData[];
+};
+
+struct GpuMeshlet {
+    vec4 boundingSphere;
+    vec4 coneAxisCutoff;
+    uint vertexOffset;
+    uint triangleOffset;
+    uint vertexCount;
+    uint triangleCount;
+};
+
+layout(std430, set = 2, binding = 2) readonly buffer MeshletBuffer {
+    GpuMeshlet meshlets[];
+};
+
+layout(std430, set = 2, binding = 3) readonly buffer MeshletVertexBuffer {
+    uint meshletVertices[];
+};
+
+layout(std430, set = 2, binding = 4) readonly buffer MeshletTriangleBuffer {
+    uint meshletTriangles[];
+};
+
+struct GpuMeshletDraw {
+    uint instanceIndex;
+    uint meshletIndex;
+    uint bucket;
+    uint flags;
+};
+
+layout(std430, set = 2, binding = 5) readonly buffer MeshletDrawBuffer {
+    GpuMeshletDraw meshletDraws[];
+};
+
+struct GpuInstance {
+    mat4 model;
+    mat4 normalMatrix;
+    vec4 boundingSphere;
+    uint firstIndex;
+    uint indexCount;
+    int vertexOffset;
+    uint materialIndex;
+    uint bucket;
+    uint flags;
+    uint _pad0;
+    uint _pad1;
+};
+
+layout(std430, set = 3, binding = 0) readonly buffer InstanceBuffer {
+    GpuInstance instances[];
+};
+
+struct TaskPayload {
+    uint drawIndices[32];
+};
+taskPayloadSharedEXT TaskPayload payload;
+
+layout(location = 0) out vec3 outWorldPos[];
+layout(location = 1) out vec3 outNormal[];
+layout(location = 2) out vec2 outTexCoord[];
+layout(location = 3) out vec4 outTangent[];
+layout(location = 4) out vec4 outColor[];
+layout(location = 5) flat out uint outMaterialIndex[];
+layout(location = 6) flat out uint outMeshletId[];
+
+void main() {
+    uint drawIdx = payload.drawIndices[gl_WorkGroupID.x];
+    GpuMeshletDraw d = meshletDraws[drawIdx];
+    GpuInstance inst = instances[d.instanceIndex];
+    GpuMeshlet m = meshlets[d.meshletIndex];
+
+    SetMeshOutputsEXT(m.vertexCount, m.triangleCount);
+
+    mat3 normMat = mat3(inst.normalMatrix);
+    float tangentSign = ((d.flags & 2u) != 0u) ? -1.0 : 1.0;
+
+    for(uint v = gl_LocalInvocationID.x; v < m.vertexCount; v += 32u) {
+        uint vIdx = meshletVertices[m.vertexOffset + v];
+        vec4 v0 = vertexData[vIdx * 4u + 0u];
+        vec4 v1 = vertexData[vIdx * 4u + 1u];
+        vec4 v2 = vertexData[vIdx * 4u + 2u];
+        vec4 v3 = vertexData[vIdx * 4u + 3u];
+
+        vec3 pos = v0.xyz;
+        vec3 nrm = vec3(v0.w, v1.xy);
+        vec2 uv = v1.zw;
+
+        vec4 worldPos = inst.model * vec4(pos, 1.0);
+        gl_MeshVerticesEXT[v].gl_Position = camera.viewProj * worldPos;
+
+        outWorldPos[v] = worldPos.xyz;
+        outNormal[v] = normalize(normMat * nrm);
+        outTexCoord[v] = uv;
+        outTangent[v] = vec4(normalize(mat3(inst.model) * v2.xyz), v2.w * tangentSign);
+        outColor[v] = v3;
+        outMaterialIndex[v] = inst.materialIndex;
+        outMeshletId[v] = drawIdx;
+    }
+
+    bool mirrored = (d.flags & 2u) != 0u;
+    for(uint t = gl_LocalInvocationID.x; t < m.triangleCount; t += 32u) {
+        uint packed = meshletTriangles[m.triangleOffset + t];
+        uvec3 tri = uvec3(packed & 0xFFu, (packed >> 8u) & 0xFFu, (packed >> 16u) & 0xFFu);
+        if(mirrored) tri.yz = tri.zy;
+        gl_PrimitiveTriangleIndicesEXT[t] = tri;
+    }
+}

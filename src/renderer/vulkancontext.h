@@ -42,6 +42,7 @@ namespace vpbr {
         bool bindlessEnabled = false;
         bool indirectCountEnabled = false;
         bool rayTracingEnabled = false;
+        bool meshShaderEnabled = false;
         uint32_t asScratchAlignment = 256;
         uint32_t maxBindlessTextures = 4096;
         float maxAnisotropy = 1.0f;
@@ -52,6 +53,9 @@ namespace vpbr {
         PFN_vkDestroyAccelerationStructureKHR       vkDestroyAccelerationStructureKHR = nullptr;
         PFN_vkCmdBuildAccelerationStructuresKHR     vkCmdBuildAccelerationStructuresKHR = nullptr;
         PFN_vkGetAccelerationStructureDeviceAddressKHR vkGetAccelerationStructureDeviceAddressKHR = nullptr;
+
+        // Phase 6: Dynamically loaded EXT Mesh Shader entrypoint
+        PFN_vkCmdDrawMeshTasksEXT vkCmdDrawMeshTasksEXT = nullptr;
 
         VkDebugUtilsMessengerEXT debugMessenger = VK_NULL_HANDLE;
 
