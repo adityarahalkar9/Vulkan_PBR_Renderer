@@ -3,6 +3,7 @@
 #include "renderer/csm.h"
 #include "renderer/clustered_lighting.h"
 #include "renderer/hiz.h"
+#include "renderer/post_process.h"
 #include "core/options.h"
 #include "scene/visibility.h"
 #include <glm/gtc/matrix_transform.hpp>
@@ -188,6 +189,35 @@ int main() {
             check(rg.passCount() == 2, "local-read graph pass count");
             check(rg.passImageBarrierCount(0) == 2, "local-read graph initial barriers");
             check(rg.passImageBarrierCount(1) == 1, "local-read depth->hiz barrier");
+        }
+
+        // Phase 4: Halton(2,3) TAA jitter, PostCompositePush layout, and multi-stage read sync
+        {
+            static_assert(sizeof(PostCompositePush) == 32);
+            check(std::abs(halton(1, 2) - 0.5f) < 1e-6f, "halton(1,2) == 0.5");
+            check(std::abs(halton(2, 2) - 0.25f) < 1e-6f, "halton(2,2) == 0.25");
+            check(std::abs(halton(1, 3) - (1.0f / 3.0f)) < 1e-6f, "halton(1,3) == 1/3");
+
+            for(uint32_t f = 0; f < 16; ++f) {
+                const glm::vec2 j = computeTaaJitter(f, 1600, 900);
+                check(std::abs(j.x) <= 1.0f / 1600.0f + 1e-6f, "TAA jitter X within half pixel");
+                check(std::abs(j.y) <= 1.0f / 900.0f + 1e-6f, "TAA jitter Y within half pixel");
+            }
+            check(computeTaaJitter(0, 1600, 900) == computeTaaJitter(16, 1600, 900), "TAA 16-phase wrap");
+
+            // Verify multi-stage read barrier (ColorAttachment -> ComputeShaderRead -> FragmentShaderRead)
+            RenderGraph rg;
+            const auto hdr = rg.importImage(RGImageImport{
+                .name = "Hdr", .image = reinterpret_cast<VkImage>(0x300),
+                .aspect = VK_IMAGE_ASPECT_COLOR_BIT,
+                .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED
+            });
+            rg.addPass("MainHDR", [&](RGPassBuilder& b) { b.write(hdr, RGImageUsage::ColorAttachmentWrite); }, {});
+            rg.addPass("PostCompute", [&](RGPassBuilder& b) { b.read(hdr, RGImageUsage::ComputeShaderRead); }, {});
+            rg.addPass("Post", [&](RGPassBuilder& b) { b.read(hdr, RGImageUsage::FragmentShaderRead); }, {});
+            rg.compile();
+            check(rg.passImageBarrierCount(1) == 1, "MainHDR -> PostCompute barrier");
+            check(rg.passImageBarrierCount(2) == 1, "PostCompute -> Post stage-visibility barrier");
         }
     }
     catch(const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }

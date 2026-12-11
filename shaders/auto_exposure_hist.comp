@@ -1,0 +1,43 @@
+#version 460
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D hdrTex;
+layout(std430, set = 0, binding = 1) buffer HistogramBuffer {
+    uint bins[256];
+} histogram;
+
+layout(push_constant) uniform HistPush {
+    uvec2 size;
+    float minLogLum;
+    float invLogLumRange;
+} pc;
+
+shared uint sBins[256];
+
+uint colorToBin(vec3 hdrColor) {
+    float lum = dot(hdrColor, vec3(0.2126, 0.7152, 0.0722));
+    if(lum < 1e-4) return 0u;
+    float logLum = clamp((log2(lum) - pc.minLogLum) * pc.invLogLumRange, 0.0, 1.0);
+    return uint(logLum * 254.0 + 1.0);
+}
+
+void main() {
+    uint localIdx = gl_LocalInvocationIndex;
+    sBins[localIdx] = 0u;
+    barrier();
+
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if(gid.x < pc.size.x && gid.y < pc.size.y) {
+        vec2 uv = (vec2(gid) + 0.5) / vec2(pc.size);
+        vec3 color = max(texture(hdrTex, uv).rgb, vec3(0.0));
+        uint bin = colorToBin(color);
+        atomicAdd(sBins[bin], 1u);
+    }
+
+    barrier();
+    uint count = sBins[localIdx];
+    if(count > 0u) {
+        atomicAdd(histogram.bins[localIdx], count);
+    }
+}

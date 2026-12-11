@@ -48,6 +48,7 @@ namespace vpbr {
         hizPyramid.init(ctx, swapchain.extent, "shaders");
         csm.create(ctx, shadowSize, shadowFormat);
         clusteredLighting.init(ctx, "shaders");
+        postProcess.init(ctx, swapchain.extent, "shaders");
         environment.create(ctx, options.environment, options.environmentIntensity);
         createHdrAndGBufferResources(ctx, swapchain.extent);
         createShadowPipelines(ctx);
@@ -67,7 +68,7 @@ namespace vpbr {
             debugUI.init(ctx, swapchain, window);
         }
 
-        LOG_INFO("Renderer initialized (Phase 3 Clustered Deferred LocalRead + 4-Cascade CSM/PCSS).");
+        LOG_INFO("Renderer initialized (Phase 4 Clustered Deferred + GTAO/TAA/Bloom/Auto-Exposure).");
     }
 
     void Renderer::cleanup(VulkanContext& ctx) {
@@ -101,6 +102,7 @@ namespace vpbr {
 
         gpuScene.cleanup(ctx);
         hizPyramid.cleanup(ctx);
+        postProcess.cleanup(ctx);
         clusteredLighting.cleanup(ctx);
         csm.cleanup(ctx);
         bindlessHeap.cleanup(ctx.device);
@@ -158,6 +160,7 @@ namespace vpbr {
         createHdrAndGBufferResources(ctx, swapchain.extent);
         updateGBufferDescriptorSet(ctx, swapchain);
         hizPyramid.resize(ctx, swapchain.extent);
+        postProcess.resize(ctx, swapchain.extent);
         hasPrevCamera = false;
 
         if(swapchain.depthFormat != oldDepthFormat) {
@@ -318,8 +321,9 @@ namespace vpbr {
         encodeSrgb = (swapchain.imageFormat != VK_FORMAT_B8G8R8A8_SRGB &&
                       swapchain.imageFormat != VK_FORMAT_R8G8B8A8_SRGB);
 
-        const float aspect = swapchain.extent.width / static_cast<float>(swapchain.extent.height);
-        updateUniformBuffers(ctx, currentFrame, scene, aspect);
+        const bool isCapture = (capture != nullptr);
+        postProcess.flipTaaHistory();
+        updateUniformBuffers(ctx, currentFrame, scene, swapchain.extent, isCapture);
         clusteredLighting.updateLights(ctx, currentFrame, scene,
                                        capture ? 0u : static_cast<uint32_t>(std::max(0, dynamicStressLights)),
                                        elapsedTime);
@@ -341,6 +345,8 @@ namespace vpbr {
             uiState.dynamicStressLights = &dynamicStressLights;
             uiState.showClusterHeatmap = &showClusterHeatmap;
             uiState.activeClusterLights = clusteredLighting.activeLightCount();
+            uiState.postSettings = &postSettings;
+            uiState.bloomMips = postProcess.bloomMipCount();
             uiState.visibleMeshes = visibleCount;
             uiState.totalMeshes = static_cast<unsigned>(scene.meshes.size());
             uiState.gpuOpaqueDrawn = lastCullStats.opaqueDrawn;
@@ -387,10 +393,10 @@ namespace vpbr {
             .mipLevels = 1,
             .layerCount = 1,
             .initialLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-            .initialStage = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+            .initialStage = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
             .initialAccess = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
             .finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-            .finalStage = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+            .finalStage = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
             .finalAccess = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT
         });
 
@@ -403,8 +409,8 @@ namespace vpbr {
                 .mipLevels = 1,
                 .layerCount = 1,
                 .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-                .initialStage = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-                .initialAccess = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT,
+                .initialStage = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                .initialAccess = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
                 .finalLayout = VK_IMAGE_LAYOUT_UNDEFINED,
                 .finalStage = VK_PIPELINE_STAGE_2_NONE,
                 .finalAccess = VK_ACCESS_2_NONE
@@ -481,6 +487,44 @@ namespace vpbr {
             .name = "ClusterLightIndices", .buffer = clusteredLighting.lightIndexBuffer(currentFrame)
         });
 
+        const auto rgGtaoRaw = renderGraph.importImage(RGImageImport{
+            .name = "GtaoRaw",
+            .image = postProcess.gtaoRawImage(),
+            .aspect = VK_IMAGE_ASPECT_COLOR_BIT,
+            .mipLevels = 1,
+            .layerCount = 1,
+            .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+            .initialStage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            .initialAccess = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+            .finalLayout = VK_IMAGE_LAYOUT_UNDEFINED
+        });
+        auto importPostSampled = [&](std::string_view name, VkImage img, uint32_t mips) {
+            return renderGraph.importImage(RGImageImport{
+                .name = name,
+                .image = img,
+                .aspect = VK_IMAGE_ASPECT_COLOR_BIT,
+                .mipLevels = mips,
+                .layerCount = 1,
+                .initialLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                .initialStage = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                .initialAccess = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                .finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                .finalStage = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                .finalAccess = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT
+            });
+        };
+        const auto rgGtaoBlur = importPostSampled("GtaoBlur", postProcess.gtaoBlurImage(), 1);
+        const auto rgTaaCurr  = importPostSampled("TaaCurr", postProcess.taaCurrentImage(), 1);
+        const auto rgTaaPrev  = importPostSampled("TaaPrev", postProcess.taaPrevImage(), 1);
+        const auto rgBloom    = importPostSampled("BloomPyramid", postProcess.bloomImageHandle(), postProcess.bloomMipCount());
+        const auto rgExposure = renderGraph.importBuffer(RGBufferImport{
+            .name = "ExposureSSBO",
+            .buffer = postProcess.exposureBufferHandle(),
+            .size = sizeof(float) * 4,
+            .initialStage = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            .initialAccess = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT
+        });
+
         const glm::mat4 pView = hasPrevCamera ? prevView : cachedView;
         const glm::mat4 pProj = hasPrevCamera ? prevProj : cachedProj;
         const glm::mat4 pVP = hasPrevCamera ? prevViewProj : cachedViewProj;
@@ -553,13 +597,38 @@ namespace vpbr {
                 hizPyramid.build(c, swapchain.depthImageView, swapchain.extent);
             });
 
+        renderGraph.addPass("PostCompute",
+            [&](RGPassBuilder& b) {
+                b.read(rgHdr, RGImageUsage::ComputeShaderRead);
+                b.read(rgDepth, RGImageUsage::ComputeShaderRead);
+                b.read(rgGbNormal, RGImageUsage::ComputeShaderRead);
+                b.read(rgTaaPrev, RGImageUsage::ComputeShaderRead);
+                b.write(rgGtaoRaw, RGImageUsage::ComputeStorageWrite);
+                b.write(rgGtaoBlur, RGImageUsage::ComputeStorageWrite);
+                b.write(rgTaaCurr, RGImageUsage::ComputeStorageWrite);
+                b.write(rgBloom, RGImageUsage::ComputeStorageWrite);
+                b.write(rgExposure, RGBufferUsage::StorageWrite);
+            },
+            [&](VkCommandBuffer c) {
+                postProcess.execute(c, hdrImage.view, hdrImage.sampler,
+                                    swapchain.depthImageView, gbNormalRough.view,
+                                    cachedView, cachedProj, glm::inverse(cachedViewProj), pVP,
+                                    scene.camera.nearPlane, scene.camera.farPlane,
+                                    lastDeltaTime > 0.0f ? lastDeltaTime : 0.016f,
+                                    postSettings, isCapture, debugView);
+            });
+
         renderGraph.addPass("Post",
             [&](RGPassBuilder& b) {
                 b.read(rgHdr, RGImageUsage::FragmentShaderRead);
+                b.read(rgTaaCurr, RGImageUsage::FragmentShaderRead);
+                b.read(rgBloom, RGImageUsage::FragmentShaderRead);
+                b.read(rgGtaoBlur, RGImageUsage::FragmentShaderRead);
+                b.read(rgExposure, RGBufferUsage::StorageRead);
                 b.write(rgSwap, RGImageUsage::ColorAttachmentWrite);
             },
             [&](VkCommandBuffer c) {
-                recordPostPass(c, imageIndex, swapchain);
+                recordPostPass(c, imageIndex, swapchain, isCapture);
             });
 
         if(drawUI) {
@@ -580,6 +649,7 @@ namespace vpbr {
         prevProj = cachedProj;
         prevViewProj = cachedViewProj;
         hasPrevCamera = true;
+        ++frameCounter;
 
         Buffer readback;
         if(capture) {
@@ -673,14 +743,17 @@ namespace vpbr {
             VK_CHECK(vkCreateDescriptorSetLayout(ctx.device, &info, nullptr, &lightingSetLayout), "");
         }
 
-        // Post Set 1: Push descriptor for HDR color sampler (Vulkan 1.4)
+        // Post Set 1: Push descriptors for HDR/TAA, Bloom, GTAO & Exposure SSBO (Vulkan 1.4)
         {
-            VkDescriptorSetLayoutBinding binding{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
-                                                 VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+            std::array<VkDescriptorSetLayoutBinding, 4> bindings{};
+            bindings[0] = {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+            bindings[1] = {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+            bindings[2] = {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+            bindings[3] = {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
             VkDescriptorSetLayoutCreateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
             info.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT;
-            info.bindingCount = 1;
-            info.pBindings = &binding;
+            info.bindingCount = static_cast<uint32_t>(bindings.size());
+            info.pBindings = bindings.data();
             VK_CHECK(vkCreateDescriptorSetLayout(ctx.device, &info, nullptr, &postSetLayout), "");
         }
     }
@@ -1073,10 +1146,16 @@ namespace vpbr {
         auto vertMod = inlineShaderModule(vertCode);
         auto fragMod = inlineShaderModule(fragCode);
 
+        VkPushConstantRange postPushRange{};
+        postPushRange.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+        postPushRange.size = sizeof(PostCompositePush);
+
         std::array<VkDescriptorSetLayout, 2> layouts = {globalSetLayout, postSetLayout};
         VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
         pli.setLayoutCount = static_cast<uint32_t>(layouts.size());
         pli.pSetLayouts = layouts.data();
+        pli.pushConstantRangeCount = 1;
+        pli.pPushConstantRanges = &postPushRange;
         VK_CHECK(vkCreatePipelineLayout(ctx.device, &pli, nullptr, &postPipelineLayout), "");
 
         VkPipelineShaderStageCreateInfo stages[2] = {};
@@ -1149,11 +1228,19 @@ namespace vpbr {
     }
 
     void Renderer::updateUniformBuffers(VulkanContext& ctx, uint32_t imageIdx,
-                                        Scene& scene, float aspect)
+                                        Scene& scene, VkExtent2D extent, bool captureMode)
     {
+        const float aspect = extent.width / static_cast<float>(std::max(1u, extent.height));
+        const glm::mat4 unjitteredProj = scene.camera.getProjectionMatrix(aspect);
+
         CameraUBO cam{};
         cam.view = scene.camera.getViewMatrix();
-        cam.proj = scene.camera.getProjectionMatrix(aspect);
+        cam.proj = unjitteredProj;
+        if(postSettings.taaEnabled && !captureMode && debugView == 0) {
+            const glm::vec2 jitter = computeTaaJitter(frameCounter, extent.width, extent.height);
+            cam.proj[2][0] += jitter.x;
+            cam.proj[2][1] += jitter.y;
+        }
         cam.viewProj = cam.proj * cam.view;
         cam.invViewProj = glm::inverse(cam.viewProj);
         cam.cameraPos = glm::vec4(scene.camera.position, 1.0f);
@@ -1164,8 +1251,8 @@ namespace vpbr {
         cam.toneMapper = toneMapper;
 
         cachedView = cam.view;
-        cachedProj = cam.proj;
-        cachedViewProj = cam.viewProj;
+        cachedProj = unjitteredProj;
+        cachedViewProj = unjitteredProj * cam.view;
 
         cameraUBOs[imageIdx].upload(ctx.allocator, &cam, sizeof(cam));
 
@@ -1435,6 +1522,7 @@ namespace vpbr {
         };
         setupGBufAtt(1, gbAlbedoAO.view);
         setupGBufAtt(2, gbNormalRough.view);
+        colorAtts[2].storeOp = VK_ATTACHMENT_STORE_OP_STORE; // Preserved for Phase 4 GTAO
         setupGBufAtt(3, gbMetalEmissive.view);
 
         VkRenderingAttachmentInfo depthAtt{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
@@ -1619,7 +1707,7 @@ namespace vpbr {
         vkCmdEndRendering(cmd);
     }
 
-    void Renderer::recordPostPass(VkCommandBuffer cmd, uint32_t imageIdx, Swapchain& swapchain) {
+    void Renderer::recordPostPass(VkCommandBuffer cmd, uint32_t imageIdx, Swapchain& swapchain, bool captureMode) {
         VkRenderingAttachmentInfo colorAtt{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
         colorAtt.imageView = swapchain.imageViews[imageIdx];
         colorAtt.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
@@ -1647,13 +1735,37 @@ namespace vpbr {
                                 postPipelineLayout, 0, 1,
                                 &globalDescriptorSets[currentFrame], 0, nullptr);
 
-        VkDescriptorImageInfo hdrInfo{hdrImage.sampler, hdrImage.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-        VkWriteDescriptorSet pushWrite{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-        pushWrite.dstBinding = 0;
-        pushWrite.descriptorCount = 1;
-        pushWrite.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        pushWrite.pImageInfo = &hdrInfo;
-        vkCmdPushDescriptorSet(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, postPipelineLayout, 1, 1, &pushWrite);
+        VkDescriptorImageInfo hdrInfo{
+            hdrImage.sampler, postProcess.activeHdrOutputView(hdrImage.view), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+        };
+        VkDescriptorImageInfo bloomInfo{
+            postProcess.linearSampler(), postProcess.bloomOutputView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+        };
+        VkDescriptorImageInfo gtaoInfo{
+            postProcess.linearSampler(), postProcess.gtaoOutputView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+        };
+        VkDescriptorBufferInfo expInfo{postProcess.exposureBufferHandle(), 0, sizeof(float) * 4};
+
+        std::array<VkWriteDescriptorSet, 4> pushWrites{};
+        pushWrites[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1,
+                         VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &hdrInfo, nullptr, nullptr};
+        pushWrites[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 1, 0, 1,
+                         VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &bloomInfo, nullptr, nullptr};
+        pushWrites[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 2, 0, 1,
+                         VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &gtaoInfo, nullptr, nullptr};
+        pushWrites[3] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 3, 0, 1,
+                         VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &expInfo, nullptr};
+        vkCmdPushDescriptorSet(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, postPipelineLayout, 1,
+                               static_cast<uint32_t>(pushWrites.size()), pushWrites.data());
+
+        PostCompositePush pc{};
+        pc.bloomIntensity = postSettings.bloomIntensity;
+        pc.gtaoStrength = postSettings.gtaoStrength;
+        pc.useAutoExposure = (postSettings.autoExposureEnabled && !captureMode && debugView == 0) ? 1u : 0u;
+        pc.gtaoPreview = (postSettings.gtaoEnabled && postSettings.gtaoPreview && !captureMode) ? 1u : 0u;
+        pc.bloomEnabled = (postSettings.bloomEnabled && debugView == 0) ? 1u : 0u;
+        pc.gtaoEnabled = (postSettings.gtaoEnabled && debugView == 0) ? 1u : 0u;
+        vkCmdPushConstants(cmd, postPipelineLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), &pc);
 
         vkCmdDraw(cmd, 3, 1, 0, 0);
         vkCmdEndRendering(cmd);

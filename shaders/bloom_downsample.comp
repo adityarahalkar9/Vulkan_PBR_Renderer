@@ -1,0 +1,82 @@
+#version 460
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D srcTex;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D dstTex;
+
+layout(push_constant) uniform BloomPush {
+    vec4 texelSize; // xy = 1/dstSize, zw = dstSize
+    float threshold;
+    float knee;
+    float filterRadius;
+    uint mipLevel;
+} pc;
+
+float luminance(vec3 c) {
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+float karisWeight(vec3 c) {
+    return 1.0 / (1.0 + luminance(c));
+}
+
+vec3 prefilter(vec3 c) {
+    float br = max(c.r, max(c.g, c.b));
+    float soft = br - pc.threshold + pc.knee;
+    soft = clamp(soft, 0.0, 2.0 * pc.knee);
+    soft = soft * soft / max(4.0 * pc.knee, 1e-5);
+    float contrib = max(soft, br - pc.threshold) / max(br, 1e-5);
+    return max(c * contrib, vec3(0.0));
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 dims = ivec2(pc.texelSize.zw);
+    if (px.x >= dims.x || px.y >= dims.y) return;
+
+    vec2 uv = (vec2(px) + 0.5) * pc.texelSize.xy;
+    vec2 srcTexel = pc.texelSize.xy * 0.5;
+
+    // 13-tap Jimenez downsample filter (Call of Duty: Advanced Warfare)
+    vec3 a = textureLod(srcTex, uv + vec2(-2.0,  2.0) * srcTexel, 0.0).rgb;
+    vec3 b = textureLod(srcTex, uv + vec2( 0.0,  2.0) * srcTexel, 0.0).rgb;
+    vec3 c = textureLod(srcTex, uv + vec2( 2.0,  2.0) * srcTexel, 0.0).rgb;
+
+    vec3 d = textureLod(srcTex, uv + vec2(-2.0,  0.0) * srcTexel, 0.0).rgb;
+    vec3 e = textureLod(srcTex, uv,                               0.0).rgb;
+    vec3 f = textureLod(srcTex, uv + vec2( 2.0,  0.0) * srcTexel, 0.0).rgb;
+
+    vec3 g = textureLod(srcTex, uv + vec2(-2.0, -2.0) * srcTexel, 0.0).rgb;
+    vec3 h = textureLod(srcTex, uv + vec2( 0.0, -2.0) * srcTexel, 0.0).rgb;
+    vec3 i = textureLod(srcTex, uv + vec2( 2.0, -2.0) * srcTexel, 0.0).rgb;
+
+    vec3 j = textureLod(srcTex, uv + vec2(-1.0,  1.0) * srcTexel, 0.0).rgb;
+    vec3 k = textureLod(srcTex, uv + vec2( 1.0,  1.0) * srcTexel, 0.0).rgb;
+    vec3 l = textureLod(srcTex, uv + vec2(-1.0, -1.0) * srcTexel, 0.0).rgb;
+    vec3 m = textureLod(srcTex, uv + vec2( 1.0, -1.0) * srcTexel, 0.0).rgb;
+
+    vec3 outColor;
+    if (pc.mipLevel == 0u) {
+        // Karis average on mip 0 suppresses subpixel fireflies
+        vec3 g0 = (a + b + d + e) * 0.25;
+        vec3 g1 = (b + c + e + f) * 0.25;
+        vec3 g2 = (d + e + g + h) * 0.25;
+        vec3 g3 = (e + f + h + i) * 0.25;
+        vec3 g4 = (j + k + l + m) * 0.25;
+        float w0 = karisWeight(g0) * 0.125;
+        float w1 = karisWeight(g1) * 0.125;
+        float w2 = karisWeight(g2) * 0.125;
+        float w3 = karisWeight(g3) * 0.125;
+        float w4 = karisWeight(g4) * 0.5;
+        outColor = (g0 * w0 + g1 * w1 + g2 * w2 + g3 * w3 + g4 * w4) / max(w0 + w1 + w2 + w3 + w4, 1e-5);
+        outColor = prefilter(outColor);
+    } else {
+        outColor  = e * 0.125;
+        outColor += (a + c + g + i) * 0.03125;
+        outColor += (b + d + f + h) * 0.0625;
+        outColor += (j + k + l + m) * 0.125;
+    }
+
+    imageStore(dstTex, px, vec4(max(outColor, vec3(0.0)), 1.0));
+}

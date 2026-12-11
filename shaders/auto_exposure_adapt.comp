@@ -1,0 +1,57 @@
+#version 460
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) buffer HistogramBuffer {
+    uint bins[256];
+} histogram;
+
+layout(std430, set = 0, binding = 1) buffer ExposureBuffer {
+    float adaptedExposure;
+    float avgLuminance;
+    float _pad0;
+    float _pad1;
+} exposureData;
+
+layout(push_constant) uniform AdaptPush {
+    uint pixelCount;
+    float minLogLum;
+    float logLumRange;
+    float timeCoeff;
+    float keyValue;
+    float minExposure;
+    float maxExposure;
+    uint _pad;
+} pc;
+
+shared float sWeightedLog[256];
+
+void main() {
+    uint idx = gl_LocalInvocationIndex;
+    uint countForBin = histogram.bins[idx];
+    sWeightedLog[idx] = float(countForBin) * float(idx);
+    barrier();
+
+    for(uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if(idx < stride) {
+            sWeightedLog[idx] += sWeightedLog[idx + stride];
+        }
+        barrier();
+    }
+
+    if(idx == 0u) {
+        uint blackPixels = histogram.bins[0];
+        float nonBlackCount = max(float(pc.pixelCount) - float(blackPixels), 1.0);
+        float weightedAvgBin = sWeightedLog[0] / nonBlackCount;
+        float avgLogLum = (weightedAvgBin - 1.0) / 254.0 * pc.logLumRange + pc.minLogLum;
+        float avgLum = max(exp2(avgLogLum), 1e-4);
+
+        float targetExposure = clamp(pc.keyValue / avgLum, pc.minExposure, pc.maxExposure);
+        float prevExposure = exposureData.adaptedExposure;
+        if(isnan(prevExposure) || prevExposure <= 0.0) prevExposure = 1.0;
+
+        float adapted = prevExposure + (targetExposure - prevExposure) * pc.timeCoeff;
+        exposureData.adaptedExposure = clamp(adapted, pc.minExposure, pc.maxExposure);
+        exposureData.avgLuminance = avgLum;
+    }
+}

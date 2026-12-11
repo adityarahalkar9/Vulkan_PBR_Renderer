@@ -1,0 +1,56 @@
+#version 460
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D rawAO;
+layout(set = 0, binding = 1) uniform sampler2D depthTex;
+layout(set = 0, binding = 2, r16f) uniform writeonly image2D outBlurAO;
+
+layout(push_constant) uniform GtaoBlurPush {
+    vec4 screenParams;
+    float nearPlane;
+    float farPlane;
+    uint _pad0;
+    uint _pad1;
+} pc;
+
+float linearizeDepth(float d) {
+    return (pc.nearPlane * pc.farPlane) / max(pc.farPlane - d * (pc.farPlane - pc.nearPlane), 1e-5);
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 dims = ivec2(pc.screenParams.xy);
+    if (px.x >= dims.x || px.y >= dims.y) return;
+
+    vec2 uv = (vec2(px) + 0.5) * pc.screenParams.zw;
+    float centerDepth = textureLod(depthTex, uv, 0.0).r;
+    if (centerDepth >= 1.0) {
+        imageStore(outBlurAO, px, vec4(1.0));
+        return;
+    }
+
+    float centerZ = linearizeDepth(centerDepth);
+    float sumAO = 0.0;
+    float sumW = 0.0;
+
+    for (int y = -2; y <= 2; ++y) {
+        for (int x = -2; x <= 2; ++x) {
+            vec2 sampleUV = clamp(uv + vec2(x, y) * pc.screenParams.zw, vec2(0.0), vec2(1.0));
+            float sampleD = textureLod(depthTex, sampleUV, 0.0).r;
+            if (sampleD >= 1.0) continue;
+
+            float sampleZ = linearizeDepth(sampleD);
+            float dz = abs(sampleZ - centerZ) / max(centerZ * 0.05, 0.02);
+            float spatialW = exp(-float(x * x + y * y) * 0.25);
+            float depthW = exp(-dz * dz);
+            float w = spatialW * depthW;
+
+            sumAO += textureLod(rawAO, sampleUV, 0.0).r * w;
+            sumW += w;
+        }
+    }
+
+    float blurred = (sumW > 1e-5) ? (sumAO / sumW) : 1.0;
+    imageStore(outBlurAO, px, vec4(clamp(blurred, 0.0, 1.0), 0.0, 0.0, 1.0));
+}

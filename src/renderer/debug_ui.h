@@ -10,6 +10,7 @@ namespace vpbr {
     class Swapchain;
     class Scene;
     struct GpuTimer;
+    struct PostProcessSettings;
 
     struct DebugUIState {
         int* debugView = nullptr;
@@ -26,6 +27,9 @@ namespace vpbr {
         int* dynamicStressLights = nullptr;
         bool* showClusterHeatmap = nullptr;
         uint32_t activeClusterLights = 0;
+        // Phase 4: GTAO, TAA, Bloom, Auto-Exposure controls
+        PostProcessSettings* postSettings = nullptr;
+        uint32_t bloomMips = 0;
 
         unsigned visibleMeshes = 0;
         unsigned totalMeshes = 0;

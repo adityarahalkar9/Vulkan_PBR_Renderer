@@ -1,0 +1,41 @@
+#version 460
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D srcTex;
+layout(set = 0, binding = 1, rgba16f) uniform image2D dstTex;
+
+layout(push_constant) uniform BloomPush {
+    vec4 texelSize; // xy = 1/dstSize, zw = dstSize
+    float threshold;
+    float knee;
+    float filterRadius;
+    uint mipLevel;
+} pc;
+
+void main() {
+    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 dstSize = ivec2(pc.texelSize.zw);
+    if(coord.x >= dstSize.x || coord.y >= dstSize.y) return;
+
+    vec2 uv = (vec2(coord) + 0.5) * pc.texelSize.xy;
+    vec2 d = pc.texelSize.xy * pc.filterRadius;
+
+    // 9-tap tent filter (Call of Duty: Advanced Warfare / Jimenez 2014)
+    vec3 a = texture(srcTex, uv + vec2(-d.x,  d.y)).rgb;
+    vec3 b = texture(srcTex, uv + vec2( 0.0,  d.y)).rgb;
+    vec3 c = texture(srcTex, uv + vec2( d.x,  d.y)).rgb;
+
+    vec3 d0 = texture(srcTex, uv + vec2(-d.x, 0.0)).rgb;
+    vec3 e  = texture(srcTex, uv).rgb;
+    vec3 f  = texture(srcTex, uv + vec2( d.x, 0.0)).rgb;
+
+    vec3 g = texture(srcTex, uv + vec2(-d.x, -d.y)).rgb;
+    vec3 h = texture(srcTex, uv + vec2( 0.0, -d.y)).rgb;
+    vec3 i = texture(srcTex, uv + vec2( d.x, -d.y)).rgb;
+
+    vec3 upsampled = (e * 4.0 + (b + d0 + f + h) * 2.0 + (a + c + g + i)) * (1.0 / 16.0);
+
+    vec3 existing = imageLoad(dstTex, coord).rgb;
+    imageStore(dstTex, coord, vec4(existing + upsampled, 1.0));
+}

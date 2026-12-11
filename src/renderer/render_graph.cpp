@@ -183,8 +183,10 @@ namespace vpbr {
 
                 const bool layoutChanged = (node.currentLayout != target.layout);
                 const bool hazard = isWriteAccess(node.currentAccess) || acc.isWrite;
+                const bool stageUncovered = ((node.currentStage & target.stage) != target.stage) ||
+                                            ((node.currentAccess & target.access) != target.access);
 
-                if(layoutChanged || hazard) {
+                if(layoutChanged || hazard || stageUncovered) {
                     VkImageMemoryBarrier2 b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
                     b.srcStageMask = node.currentStage != VK_PIPELINE_STAGE_2_NONE
                         ? node.currentStage : VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;

@@ -13,6 +13,7 @@
 #include "renderer/gpu_scene.h"
 #include "renderer/gpu_timer.h"
 #include "renderer/hiz.h"
+#include "renderer/post_process.h"
 #include "renderer/render_graph.h"
 
 #include "renderer/swapchain.h"
@@ -60,10 +61,10 @@ namespace vpbr {
         void createPresentSemaphores(VulkanContext& ctx, size_t count);
 
         void updateUniformBuffers(VulkanContext& ctx, uint32_t imageIdx,
-                                  Scene& scene, float aspect);
+                                  Scene& scene, VkExtent2D extent, bool captureMode);
         void recordShadowPass(VkCommandBuffer cmd, Scene& scene);
         void recordMainPass(VkCommandBuffer cmd, Swapchain& swapchain, Scene& scene);
-        void recordPostPass(VkCommandBuffer cmd, uint32_t imageIdx, Swapchain& swapchain);
+        void recordPostPass(VkCommandBuffer cmd, uint32_t imageIdx, Swapchain& swapchain, bool captureMode);
 
         // Descriptor layouts
         VkDescriptorSetLayout globalSetLayout = VK_NULL_HANDLE;
@@ -113,6 +114,11 @@ namespace vpbr {
         int dynamicStressLights = 0;
         bool showClusterHeatmap = false;
         float elapsedTime = 0.0f;
+
+        // Phase 4: Production Post-Processing Stack (GTAO, TAA, Bloom, Auto-Exposure)
+        PostProcessStack postProcess;
+        PostProcessSettings postSettings{};
+        uint32_t frameCounter = 0;
 
         // Offscreen HDR color buffer
         Image hdrImage;

@@ -1,5 +1,6 @@
 #include "renderer/debug_ui.h"
 #include "renderer/gpu_timer.h"
+#include "renderer/post_process.h"
 #include "renderer/swapchain.h"
 #include "renderer/vulkancontext.h"
 #include "scene/scene.h"
@@ -124,23 +125,13 @@ namespace vpbr {
         if(!initialized || !visible) return;
 
         ImGui::SetNextWindowPos(ImVec2(14.0f, 14.0f), ImGuiCond_FirstUseEver);
-        ImGui::SetNextWindowSize(ImVec2(345.0f, 0.0f), ImGuiCond_FirstUseEver);
+        ImGui::SetNextWindowSize(ImVec2(355.0f, 0.0f), ImGuiCond_FirstUseEver);
 
         if(ImGui::Begin("Vulkan 1.4 Inspector (F4)", &visible)) {
             ImGui::TextUnformatted(ctx.deviceProperties.deviceName);
             const float fps = state.frameDt > 0.0f ? (1.0f / state.frameDt) : 0.0f;
             ImGui::Text("CPU: %.2f ms (%.0f FPS) | Instances: %u",
                         state.frameDt * 1000.0f, fps, state.totalMeshes);
-
-            ImGui::Separator();
-            if(ImGui::CollapsingHeader("GPU-Driven Pipeline (Phase 2)", ImGuiTreeNodeFlags_DefaultOpen)) {
-                ImGui::Text("Bindless Textures: %u / %u", state.bindlessTextures, ctx.maxBindlessTextures);
-                ImGui::Text("Indirect Drawn: %u opaque, %u mask", state.gpuOpaqueDrawn, state.gpuMaskDrawn);
-                ImGui::Text("GPU Culled: %u frustum, %u Hi-Z (%u mips)",
-                            state.gpuFrustumCulled, state.gpuHiZCulled, state.hizMips);
-                if(state.gpuFrustumCull) ImGui::Checkbox("GPU Frustum Culling", state.gpuFrustumCull);
-                if(state.gpuHiZCull) ImGui::Checkbox("Hi-Z Occlusion Culling", state.gpuHiZCull);
-            }
 
             ImGui::Separator();
             if(ImGui::CollapsingHeader("Render Graph GPU Timings", ImGuiTreeNodeFlags_DefaultOpen)) {
@@ -159,7 +150,40 @@ namespace vpbr {
             }
 
             ImGui::Separator();
-            if(ImGui::CollapsingHeader("Lighting & Post-Process", ImGuiTreeNodeFlags_DefaultOpen)) {
+            if(ImGui::CollapsingHeader("Phase 4: Post-Processing Stack", ImGuiTreeNodeFlags_DefaultOpen)) {
+                if(auto* ps = state.postSettings) {
+                    ImGui::Checkbox("GTAO (Screen-Space AO)", &ps->gtaoEnabled);
+                    if(ps->gtaoEnabled) {
+                        ImGui::SameLine();
+                        ImGui::Checkbox("AO Preview", &ps->gtaoPreview);
+                        ImGui::SliderFloat("GTAO Radius", &ps->gtaoRadius, 0.1f, 2.5f, "%.2f m");
+                        ImGui::SliderFloat("GTAO Strength", &ps->gtaoStrength, 0.0f, 2.0f, "%.2f");
+                    }
+
+                    ImGui::Checkbox("TAA (16x Halton + YCoCg Clip)", &ps->taaEnabled);
+                    if(ps->taaEnabled) {
+                        ImGui::SliderFloat("TAA Feedback", &ps->taaBlend, 0.02f, 0.35f, "%.2f");
+                    }
+
+                    ImGui::Checkbox("Physical HDR Bloom", &ps->bloomEnabled);
+                    if(ps->bloomEnabled) {
+                        ImGui::SameLine();
+                        ImGui::TextDisabled("(%u mips)", state.bloomMips);
+                        ImGui::SliderFloat("Bloom Threshold", &ps->bloomThreshold, 0.25f, 4.0f, "%.2f");
+                        ImGui::SliderFloat("Bloom Intensity", &ps->bloomIntensity, 0.0f, 0.4f, "%.3f");
+                        ImGui::SliderFloat("Bloom Radius", &ps->bloomRadius, 0.25f, 2.5f, "%.2f");
+                    }
+
+                    ImGui::Checkbox("Histogram Auto-Exposure", &ps->autoExposureEnabled);
+                    if(ps->autoExposureEnabled) {
+                        ImGui::SliderFloat("Adapt Speed", &ps->autoExposureSpeed, 0.25f, 8.0f, "%.2f");
+                        ImGui::SliderFloat("Middle Grey Key", &ps->autoExposureKey, 0.05f, 0.45f, "%.2f");
+                    }
+                }
+            }
+
+            ImGui::Separator();
+            if(ImGui::CollapsingHeader("Lighting & Tone Mapping", ImGuiTreeNodeFlags_DefaultOpen)) {
                 if(state.exposureStops) {
                     ImGui::SliderFloat("Exposure (EV)", state.exposureStops, -8.0f, 8.0f, "%+.1f");
                 }
@@ -183,31 +207,29 @@ namespace vpbr {
             }
 
             ImGui::Separator();
-            if(ImGui::CollapsingHeader("Phase 3: Clustered Deferred & 4-CSM", ImGuiTreeNodeFlags_DefaultOpen)) {
+            if(ImGui::CollapsingHeader("Phase 3: Clustered Deferred & 4-CSM")) {
                 ImGui::Text("LocalRead G-Buffer: 1-Pass (3x RGBA16F + D32F)");
                 ImGui::Text("Froxel Grid: 16x9x24 (3456) | Active Lights: %u", state.activeClusterLights);
-                if(state.pcssEnabled) {
-                    ImGui::Checkbox("PCSS Variable Soft Shadows", state.pcssEnabled);
-                }
-                if(state.csmLightSize) {
-                    ImGui::SliderFloat("PCSS Light Size", state.csmLightSize, 0.005f, 0.15f, "%.3f");
-                }
-                if(state.csmSplitLambda) {
-                    ImGui::SliderFloat("CSM Split Lambda", state.csmSplitLambda, 0.0f, 1.0f, "%.2f");
-                }
-                if(state.showCascades) {
-                    ImGui::Checkbox("Visualize Shadow Cascades", state.showCascades);
-                }
-                if(state.dynamicStressLights) {
-                    ImGui::SliderInt("Dynamic Point Lights", state.dynamicStressLights, 0, 128);
-                }
-                if(state.showClusterHeatmap) {
-                    ImGui::Checkbox("Cluster Light Heatmap", state.showClusterHeatmap);
-                }
+                if(state.pcssEnabled) ImGui::Checkbox("PCSS Variable Soft Shadows", state.pcssEnabled);
+                if(state.csmLightSize) ImGui::SliderFloat("PCSS Light Size", state.csmLightSize, 0.005f, 0.15f, "%.3f");
+                if(state.csmSplitLambda) ImGui::SliderFloat("CSM Split Lambda", state.csmSplitLambda, 0.0f, 1.0f, "%.2f");
+                if(state.showCascades) ImGui::Checkbox("Visualize Shadow Cascades", state.showCascades);
+                if(state.dynamicStressLights) ImGui::SliderInt("Dynamic Point Lights", state.dynamicStressLights, 0, 128);
+                if(state.showClusterHeatmap) ImGui::Checkbox("Cluster Light Heatmap", state.showClusterHeatmap);
             }
 
             ImGui::Separator();
-            if(ImGui::CollapsingHeader("Camera (Blender Orbit)", ImGuiTreeNodeFlags_DefaultOpen)) {
+            if(ImGui::CollapsingHeader("Phase 2: GPU-Driven Pipeline")) {
+                ImGui::Text("Bindless Textures: %u / %u", state.bindlessTextures, ctx.maxBindlessTextures);
+                ImGui::Text("Indirect Drawn: %u opaque, %u mask", state.gpuOpaqueDrawn, state.gpuMaskDrawn);
+                ImGui::Text("GPU Culled: %u frustum, %u Hi-Z (%u mips)",
+                            state.gpuFrustumCulled, state.gpuHiZCulled, state.hizMips);
+                if(state.gpuFrustumCull) ImGui::Checkbox("GPU Frustum Culling", state.gpuFrustumCull);
+                if(state.gpuHiZCull) ImGui::Checkbox("Hi-Z Occlusion Culling", state.gpuHiZCull);
+            }
+
+            ImGui::Separator();
+            if(ImGui::CollapsingHeader("Camera (Blender Orbit)")) {
                 bool orbit = scene.camera.orbitMode;
                 if(ImGui::Checkbox("Orbit Mode (Tab)", &orbit)) {
                     scene.camera.setOrbitMode(orbit);
