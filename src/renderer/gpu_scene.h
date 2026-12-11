@@ -146,6 +146,8 @@ namespace vpbr {
         uint32_t maxDraws() const { return maxDrawCount; }
         VkDeviceAddress instanceBufferAddress() const { return instanceBDA; }
         VkDeviceAddress materialBufferAddress() const { return materialBDA; }
+        VkBuffer instanceBufferHandle() const { return instanceBuffer.buffer; }
+        VkBuffer materialBufferHandle() const { return materialBuffer.buffer; }
 
     private:
         struct FrameBuffers {

@@ -29,6 +29,7 @@ add_executable(VulkanPBR
     src/renderer/hiz.cpp
     src/renderer/mesh_loader.cpp
     src/renderer/post_process.cpp
+    src/renderer/ray_tracing.cpp
     src/renderer/render_graph.cpp
     src/renderer/renderer.cpp
     src/renderer/swapchain.cpp
@@ -60,6 +61,7 @@ foreach(shader IN ITEMS
     taa.comp
     bloom_downsample.comp bloom_upsample.comp
     auto_exposure_hist.comp auto_exposure_adapt.comp
+    rt_effects.comp
     ibl_equirect_to_cube.comp ibl_irradiance.comp ibl_prefilter.comp ibl_brdf.comp)
     set(source "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${shader}")
     set(output "${runtime_dir}/shaders/${shader}.spv")

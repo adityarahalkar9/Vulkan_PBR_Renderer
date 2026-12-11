@@ -14,6 +14,7 @@
 #include "renderer/gpu_timer.h"
 #include "renderer/hiz.h"
 #include "renderer/post_process.h"
+#include "renderer/ray_tracing.h"
 #include "renderer/render_graph.h"
 
 #include "renderer/swapchain.h"
@@ -64,7 +65,7 @@ namespace vpbr {
                                   Scene& scene, VkExtent2D extent, bool captureMode);
         void recordShadowPass(VkCommandBuffer cmd, Scene& scene);
         void recordMainPass(VkCommandBuffer cmd, Swapchain& swapchain, Scene& scene);
-        void recordPostPass(VkCommandBuffer cmd, uint32_t imageIdx, Swapchain& swapchain, bool captureMode);
+        void recordPostPass(VkCommandBuffer cmd, uint32_t imageIdx, Swapchain& swapchain, bool captureMode, VkImageView activeHdrView);
 
         // Descriptor layouts
         VkDescriptorSetLayout globalSetLayout = VK_NULL_HANDLE;
@@ -119,6 +120,10 @@ namespace vpbr {
         PostProcessStack postProcess;
         PostProcessSettings postSettings{};
         uint32_t frameCounter = 0;
+
+        // Phase 5: Hardware Ray Tracing (VK_KHR_acceleration_structure + VK_KHR_ray_query)
+        RayTracingContext rayTracing;
+        RayTracingSettings rtSettings{};
 
         // Offscreen HDR color buffer
         Image hdrImage;

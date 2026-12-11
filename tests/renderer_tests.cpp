@@ -4,6 +4,7 @@
 #include "renderer/clustered_lighting.h"
 #include "renderer/hiz.h"
 #include "renderer/post_process.h"
+#include "renderer/ray_tracing.h"
 #include "core/options.h"
 #include "scene/visibility.h"
 #include <glm/gtc/matrix_transform.hpp>
@@ -218,6 +219,22 @@ int main() {
             rg.compile();
             check(rg.passImageBarrierCount(1) == 1, "MainHDR -> PostCompute barrier");
             check(rg.passImageBarrierCount(2) == 1, "PostCompute -> Post stage-visibility barrier");
+        }
+
+        // Phase 5: Hardware Ray Tracing layout, 3x4 row-major transform, and scratch alignment checks
+        {
+            static_assert(sizeof(Vertex) == 64);
+            static_assert(sizeof(RtPushConstants) == 48);
+
+            const glm::mat4 t = glm::translate(glm::mat4(1.0f), glm::vec3(3.0f, -2.0f, 5.5f));
+            const VkTransformMatrixKHR vkT = toVkTransformMatrix(t);
+            check(std::abs(vkT.matrix[0][0] - 1.0f) < 1e-6f, "RT transform diag X");
+            check(std::abs(vkT.matrix[0][3] - 3.0f) < 1e-6f, "RT transform tx");
+            check(std::abs(vkT.matrix[1][3] + 2.0f) < 1e-6f, "RT transform ty");
+            check(std::abs(vkT.matrix[2][3] - 5.5f) < 1e-6f, "RT transform tz");
+
+            check(alignDeviceAddress(0x101, 256) == 0x200, "RT scratch align up");
+            check(alignDeviceAddress(0x200, 256) == 0x200, "RT scratch already aligned");
         }
     }
     catch(const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }

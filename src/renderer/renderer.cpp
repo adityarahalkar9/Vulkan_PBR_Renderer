@@ -49,6 +49,7 @@ namespace vpbr {
         csm.create(ctx, shadowSize, shadowFormat);
         clusteredLighting.init(ctx, "shaders");
         postProcess.init(ctx, swapchain.extent, "shaders");
+        rayTracing.init(ctx, swapchain.extent, "shaders");
         environment.create(ctx, options.environment, options.environmentIntensity);
         createHdrAndGBufferResources(ctx, swapchain.extent);
         createShadowPipelines(ctx);
@@ -60,6 +61,7 @@ namespace vpbr {
         createLightingDescriptorSets(ctx, MAX_FRAMES_IN_FLIGHT);
         createGBufferDescriptorSet(ctx, swapchain);
         gpuScene.uploadScene(ctx, scene, bindlessHeap, defaultWhiteTex, defaultNormalTex);
+        rayTracing.buildSceneAS(ctx, scene);
         createCommandBuffers(ctx);
         createSyncObjects(ctx);
         createPresentSemaphores(ctx, swapchain.images.size());
@@ -68,7 +70,7 @@ namespace vpbr {
             debugUI.init(ctx, swapchain, window);
         }
 
-        LOG_INFO("Renderer initialized (Phase 4 Clustered Deferred + GTAO/TAA/Bloom/Auto-Exposure).");
+        LOG_INFO("Renderer initialized (Phase 5 Clustered Deferred + Post Stack + Hardware Ray Tracing).");
     }
 
     void Renderer::cleanup(VulkanContext& ctx) {
@@ -102,6 +104,7 @@ namespace vpbr {
 
         gpuScene.cleanup(ctx);
         hizPyramid.cleanup(ctx);
+        rayTracing.cleanup(ctx);
         postProcess.cleanup(ctx);
         clusteredLighting.cleanup(ctx);
         csm.cleanup(ctx);
@@ -161,6 +164,7 @@ namespace vpbr {
         updateGBufferDescriptorSet(ctx, swapchain);
         hizPyramid.resize(ctx, swapchain.extent);
         postProcess.resize(ctx, swapchain.extent);
+        rayTracing.resize(ctx, swapchain.extent);
         hasPrevCamera = false;
 
         if(swapchain.depthFormat != oldDepthFormat) {
@@ -347,6 +351,10 @@ namespace vpbr {
             uiState.activeClusterLights = clusteredLighting.activeLightCount();
             uiState.postSettings = &postSettings;
             uiState.bloomMips = postProcess.bloomMipCount();
+            uiState.rtSettings = &rtSettings;
+            uiState.rtSupported = rayTracing.isReady();
+            uiState.rtBlasCount = rayTracing.blasCount();
+            uiState.rtTlasInstances = rayTracing.tlasInstanceCount();
             uiState.visibleMeshes = visibleCount;
             uiState.totalMeshes = static_cast<unsigned>(scene.meshes.size());
             uiState.gpuOpaqueDrawn = lastCullStats.opaqueDrawn;
@@ -597,9 +605,37 @@ namespace vpbr {
                 hizPyramid.build(c, swapchain.depthImageView, swapchain.extent);
             });
 
+        const bool runRT = rayTracing.isReady() && rtSettings.enabled && !isCapture && debugView == 0 &&
+                           (rtSettings.rtShadows || rtSettings.rtReflections || rtSettings.rtAO || rtSettings.debugMode != 0);
+
+        RGImageHandle rgPostInputHdr = rgHdr;
+        VkImageView postInputHdrView = hdrImage.view;
+
+        if(runRT) {
+            const auto rgRtHdr = importPostSampled("RayTracedHDR", rayTracing.outputImage(), 1);
+            renderGraph.addPass("RayTrace",
+                [&](RGPassBuilder& b) {
+                    b.read(rgHdr, RGImageUsage::ComputeShaderRead);
+                    b.read(rgGbAlbedo, RGImageUsage::ComputeShaderRead);
+                    b.read(rgGbNormal, RGImageUsage::ComputeShaderRead);
+                    b.read(rgGbMetal, RGImageUsage::ComputeShaderRead);
+                    b.read(rgDepth, RGImageUsage::ComputeShaderRead);
+                    b.write(rgRtHdr, RGImageUsage::ComputeStorageWrite);
+                },
+                [&](VkCommandBuffer c) {
+                    rayTracing.execute(c, hdrImage.view, hdrImage.sampler,
+                                       gbAlbedoAO.view, gbNormalRough.view, gbMetalEmissive.view,
+                                       swapchain.depthImageView, environment,
+                                       cameraUBOs[currentFrame].buffer, lightsUBOs[currentFrame].buffer,
+                                       scene, gpuScene, frameCounter, rtSettings);
+                });
+            rgPostInputHdr = rgRtHdr;
+            postInputHdrView = rayTracing.outputView();
+        }
+
         renderGraph.addPass("PostCompute",
             [&](RGPassBuilder& b) {
-                b.read(rgHdr, RGImageUsage::ComputeShaderRead);
+                b.read(rgPostInputHdr, RGImageUsage::ComputeShaderRead);
                 b.read(rgDepth, RGImageUsage::ComputeShaderRead);
                 b.read(rgGbNormal, RGImageUsage::ComputeShaderRead);
                 b.read(rgTaaPrev, RGImageUsage::ComputeShaderRead);
@@ -610,7 +646,7 @@ namespace vpbr {
                 b.write(rgExposure, RGBufferUsage::StorageWrite);
             },
             [&](VkCommandBuffer c) {
-                postProcess.execute(c, hdrImage.view, hdrImage.sampler,
+                postProcess.execute(c, postInputHdrView, hdrImage.sampler,
                                     swapchain.depthImageView, gbNormalRough.view,
                                     cachedView, cachedProj, glm::inverse(cachedViewProj), pVP,
                                     scene.camera.nearPlane, scene.camera.farPlane,
@@ -620,7 +656,7 @@ namespace vpbr {
 
         renderGraph.addPass("Post",
             [&](RGPassBuilder& b) {
-                b.read(rgHdr, RGImageUsage::FragmentShaderRead);
+                b.read(rgPostInputHdr, RGImageUsage::FragmentShaderRead);
                 b.read(rgTaaCurr, RGImageUsage::FragmentShaderRead);
                 b.read(rgBloom, RGImageUsage::FragmentShaderRead);
                 b.read(rgGtaoBlur, RGImageUsage::FragmentShaderRead);
@@ -628,7 +664,7 @@ namespace vpbr {
                 b.write(rgSwap, RGImageUsage::ColorAttachmentWrite);
             },
             [&](VkCommandBuffer c) {
-                recordPostPass(c, imageIndex, swapchain, isCapture);
+                recordPostPass(c, imageIndex, swapchain, isCapture, postInputHdrView);
             });
 
         if(drawUI) {
@@ -1522,8 +1558,10 @@ namespace vpbr {
         };
         setupGBufAtt(1, gbAlbedoAO.view);
         setupGBufAtt(2, gbNormalRough.view);
-        colorAtts[2].storeOp = VK_ATTACHMENT_STORE_OP_STORE; // Preserved for Phase 4 GTAO
         setupGBufAtt(3, gbMetalEmissive.view);
+        colorAtts[1].storeOp = VK_ATTACHMENT_STORE_OP_STORE; // Preserved for Phase 5 RT
+        colorAtts[2].storeOp = VK_ATTACHMENT_STORE_OP_STORE; // Preserved for Phase 4 GTAO + Phase 5 RT
+        colorAtts[3].storeOp = VK_ATTACHMENT_STORE_OP_STORE; // Preserved for Phase 5 RT
 
         VkRenderingAttachmentInfo depthAtt{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
         depthAtt.imageView = swapchain.depthImageView;
@@ -1707,7 +1745,7 @@ namespace vpbr {
         vkCmdEndRendering(cmd);
     }
 
-    void Renderer::recordPostPass(VkCommandBuffer cmd, uint32_t imageIdx, Swapchain& swapchain, bool captureMode) {
+    void Renderer::recordPostPass(VkCommandBuffer cmd, uint32_t imageIdx, Swapchain& swapchain, bool captureMode, VkImageView activeHdrView) {
         VkRenderingAttachmentInfo colorAtt{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
         colorAtt.imageView = swapchain.imageViews[imageIdx];
         colorAtt.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
@@ -1736,7 +1774,7 @@ namespace vpbr {
                                 &globalDescriptorSets[currentFrame], 0, nullptr);
 
         VkDescriptorImageInfo hdrInfo{
-            hdrImage.sampler, postProcess.activeHdrOutputView(hdrImage.view), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+            hdrImage.sampler, postProcess.activeHdrOutputView(activeHdrView), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
         };
         VkDescriptorImageInfo bloomInfo{
             postProcess.linearSampler(), postProcess.bloomOutputView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL

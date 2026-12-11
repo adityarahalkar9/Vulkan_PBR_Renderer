@@ -136,14 +136,20 @@ namespace vpbr {
         if(vertices.empty() || indices.empty() || indices.size() > UINT32_MAX || vertices.size() > UINT32_MAX)
             throw std::invalid_argument("Invalid mesh size");
 
+        VkBufferUsageFlags extraUsage = VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+                                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        if(ctx.rayTracingEnabled) {
+            extraUsage |= VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
+        }
+
         const VkDeviceSize vertexSize = sizeof(Vertex) * vertices.size();
         vertexBuffer.create(ctx.allocator, vertexSize,
-                            VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                            VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | extraUsage,
                             VMA_MEMORY_USAGE_GPU_ONLY);
 
         const VkDeviceSize indexSize = sizeof(uint32_t) * indices.size();
         indexBuffer.create(ctx.allocator, indexSize,
-                           VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                           VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | extraUsage,
                            VMA_MEMORY_USAGE_GPU_ONLY);
 
         Buffer staging;
@@ -161,8 +167,13 @@ namespace vpbr {
         VkMemoryBarrier2 ready{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
         ready.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
         ready.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-        ready.dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT;
-        ready.dstAccessMask = VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_2_INDEX_READ_BIT;
+        ready.dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        ready.dstAccessMask = VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_2_INDEX_READ_BIT |
+                              VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+        if(ctx.rayTracingEnabled) {
+            ready.dstStageMask |= VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+            ready.dstAccessMask |= VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR;
+        }
         VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
         dep.memoryBarrierCount = 1;
         dep.pMemoryBarriers = &ready;

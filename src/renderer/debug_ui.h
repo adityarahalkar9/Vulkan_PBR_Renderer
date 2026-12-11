@@ -11,6 +11,7 @@ namespace vpbr {
     class Scene;
     struct GpuTimer;
     struct PostProcessSettings;
+    struct RayTracingSettings;
 
     struct DebugUIState {
         int* debugView = nullptr;
@@ -30,6 +31,11 @@ namespace vpbr {
         // Phase 4: GTAO, TAA, Bloom, Auto-Exposure controls
         PostProcessSettings* postSettings = nullptr;
         uint32_t bloomMips = 0;
+        // Phase 5: Hardware Ray Tracing controls
+        RayTracingSettings* rtSettings = nullptr;
+        bool rtSupported = false;
+        uint32_t rtBlasCount = 0;
+        uint32_t rtTlasInstances = 0;
 
         unsigned visibleMeshes = 0;
         unsigned totalMeshes = 0;

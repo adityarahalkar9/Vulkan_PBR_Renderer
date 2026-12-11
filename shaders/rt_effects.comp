@@ -1,0 +1,316 @@
+#version 460
+#extension GL_EXT_ray_query : require
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D hdrIn;
+layout(set = 0, binding = 1) uniform sampler2D gbAlbedoAO;
+layout(set = 0, binding = 2) uniform sampler2D gbNormalRough;
+layout(set = 0, binding = 3) uniform sampler2D gbMetalEmissive;
+layout(set = 0, binding = 4) uniform sampler2D depthTex;
+layout(set = 0, binding = 5) uniform samplerCube irradianceMap;
+layout(set = 0, binding = 6) uniform samplerCube reflectionMap;
+layout(set = 0, binding = 7) uniform sampler2D brdfTable;
+layout(set = 0, binding = 8, rgba16f) uniform writeonly image2D rtHdrOut;
+layout(set = 0, binding = 9) uniform accelerationStructureEXT topLevelAS;
+
+layout(set = 0, binding = 10) uniform CameraUBO {
+    mat4 view;
+    mat4 proj;
+    mat4 viewProj;
+    mat4 invViewProj;
+    vec4 cameraPos;
+    float exposure;
+    int debugView;
+    int shadowsEnabled;
+    int encodeSrgb;
+    int toneMapper;
+} camera;
+
+struct LightData {
+    vec4 position;
+    vec4 direction;
+    vec4 color;
+    mat4 lightSpaceMatrix;
+};
+
+layout(set = 0, binding = 11) uniform LightsUBO {
+    LightData lights[4];
+    int numLights;
+} lightsUBO;
+
+// Flat 64-byte Vertex buffer (4x vec4 per vertex: pos+nx, nyz+uv, tangent, color)
+layout(std430, set = 0, binding = 12) readonly buffer VertexBuffer {
+    vec4 vertexData[];
+};
+
+layout(std430, set = 0, binding = 13) readonly buffer IndexBuffer {
+    uint indices[];
+};
+
+struct GpuInstance {
+    mat4 model;
+    mat4 normalMatrix;
+    vec4 boundingSphere;
+    uint firstIndex;
+    uint indexCount;
+    int vertexOffset;
+    uint materialIndex;
+    uint bucket;
+    uint flags;
+    uint _pad0;
+    uint _pad1;
+};
+
+layout(std430, set = 0, binding = 14) readonly buffer InstanceBuffer {
+    GpuInstance instances[];
+};
+
+struct GpuMaterial {
+    vec4 baseColorFactor;
+    vec4 emissiveFactor;
+    float metallicFactor;
+    float roughnessFactor;
+    float normalScale;
+    float occlusionStrength;
+    float alphaCutoff;
+    int doubleSided;
+    uint baseColorTex;
+    uint metallicRoughnessTex;
+    uint normalTex;
+    uint occlusionTex;
+    uint emissiveTex;
+    uint _pad;
+};
+
+layout(std430, set = 0, binding = 15) readonly buffer MaterialBuffer {
+    GpuMaterial materials[];
+};
+
+layout(push_constant) uniform RtPush {
+    vec4 screenParams; // xy = size, zw = 1/size
+    uint frameIndex;
+    uint flags;        // bit 0=rtShadows, bit 1=rtReflections, bit 2=rtAO
+    uint shadowSamples;
+    uint debugMode;    // 0=Composite, 1=Reflections, 2=Shadows, 3=RTAO
+    float sunAngularRadius;
+    float maxRoughness;
+    float reflectionStrength;
+    float aoRadius;
+} pc;
+
+const float PI = 3.14159265358979323846;
+const float GOLDEN_ANGLE = 2.399963229728653;
+
+float ign(vec2 pixel, uint frame) {
+    vec2 p = pixel + float(frame & 63u) * vec2(5.588238, 1.381966);
+    return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+}
+
+void buildOrthonormalBasis(vec3 N, out vec3 T, out vec3 B) {
+    vec3 up = abs(N.z) < 0.999 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);
+    T = normalize(cross(up, N));
+    B = cross(N, T);
+}
+
+bool traceShadowRay(vec3 origin, vec3 dir, float tMax) {
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(
+        rq, topLevelAS,
+        gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT,
+        0xFFu, origin, 0.002, dir, tMax);
+    while(rayQueryProceedEXT(rq)) {}
+    return rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT;
+}
+
+vec3 sampleGGXDirection(vec3 N, vec3 V, float roughness, vec2 xi) {
+    float a = max(roughness * roughness, 0.002);
+    float phi = 2.0 * PI * xi.x;
+    float cosTheta = sqrt((1.0 - xi.y) / (1.0 + (a * a - 1.0) * xi.y));
+    float sinTheta = sqrt(max(1.0 - cosTheta * cosTheta, 0.0));
+
+    vec3 Hlocal = vec3(cos(phi) * sinTheta, sin(phi) * sinTheta, cosTheta);
+    vec3 T, B;
+    buildOrthonormalBasis(N, T, B);
+    vec3 H = normalize(T * Hlocal.x + B * Hlocal.y + N * Hlocal.z);
+    return normalize(reflect(-V, H));
+}
+
+vec3 shadeReflectionRay(vec3 origin, vec3 dir, vec3 sunDir, vec3 sunRadiance, float roughness, bool useShadows) {
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(
+        rq, topLevelAS,
+        gl_RayFlagsOpaqueEXT,
+        0xFFu, origin, 0.003, dir, 100.0);
+    while(rayQueryProceedEXT(rq)) {}
+
+    if(rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
+        float maxLod = float(max(textureQueryLevels(reflectionMap) - 1, 0));
+        return textureLod(reflectionMap, dir, roughness * maxLod).rgb;
+    }
+
+    uint instId = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true));
+    uint primId = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, true));
+    vec2 bary = rayQueryGetIntersectionBarycentricsEXT(rq, true);
+    float hitT = rayQueryGetIntersectionTEXT(rq, true);
+    vec3 hitPos = origin + dir * hitT;
+
+    GpuInstance inst = instances[instId];
+    GpuMaterial mat = materials[inst.materialIndex];
+
+    uint i0 = uint(int(indices[inst.firstIndex + primId * 3u + 0u]) + inst.vertexOffset);
+    uint i1 = uint(int(indices[inst.firstIndex + primId * 3u + 1u]) + inst.vertexOffset);
+    uint i2 = uint(int(indices[inst.firstIndex + primId * 3u + 2u]) + inst.vertexOffset);
+
+    vec3 n0 = vec3(vertexData[i0 * 4u + 0u].w, vertexData[i0 * 4u + 1u].xy);
+    vec3 n1 = vec3(vertexData[i1 * 4u + 0u].w, vertexData[i1 * 4u + 1u].xy);
+    vec3 n2 = vec3(vertexData[i2 * 4u + 0u].w, vertexData[i2 * 4u + 1u].xy);
+
+    vec3 c0 = vertexData[i0 * 4u + 3u].rgb;
+    vec3 c1 = vertexData[i1 * 4u + 3u].rgb;
+    vec3 c2 = vertexData[i2 * 4u + 3u].rgb;
+
+    float w0 = 1.0 - bary.x - bary.y;
+    vec3 localN = normalize(n0 * w0 + n1 * bary.x + n2 * bary.y);
+    vec3 worldN = normalize(mat3(inst.normalMatrix) * localN);
+    if(dot(worldN, dir) > 0.0) worldN = -worldN;
+
+    vec3 hitAlbedo = mat.baseColorFactor.rgb * (c0 * w0 + c1 * bary.x + c2 * bary.y);
+    float hitMetallic = clamp(mat.metallicFactor, 0.0, 1.0);
+    vec3 hitEmissive = mat.emissiveFactor.rgb;
+
+    // Secondary 1-ray hardware shadow test on hit surface
+    float hitShadow = 0.0;
+    float NdotL = max(dot(worldN, sunDir), 0.0);
+    if(useShadows && NdotL > 0.0) {
+        if(traceShadowRay(hitPos + worldN * 0.005, sunDir, 60.0)) {
+            hitShadow = 1.0;
+        }
+    }
+
+    vec3 diffuse = (hitAlbedo * (1.0 - hitMetallic) / PI) * sunRadiance * NdotL * (1.0 - hitShadow);
+    vec3 iblDiff = texture(irradianceMap, worldN).rgb * hitAlbedo * (1.0 - hitMetallic);
+    vec3 iblSpec = textureLod(reflectionMap, reflect(dir, worldN), mat.roughnessFactor * 4.0).rgb *
+                   mix(vec3(0.04), hitAlbedo, hitMetallic) * 0.5;
+    return diffuse + iblDiff + iblSpec + hitEmissive;
+}
+
+void main() {
+    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = ivec2(pc.screenParams.xy);
+    if(coord.x >= size.x || coord.y >= size.y) return;
+
+    vec3 hdr = texelFetch(hdrIn, coord, 0).rgb;
+    float depth = texelFetch(depthTex, coord, 0).r;
+    if(depth >= 1.0) {
+        if(pc.debugMode == 1u) imageStore(rtHdrOut, coord, vec4(0.0, 0.0, 0.0, 1.0));
+        else if(pc.debugMode == 2u || pc.debugMode == 3u) imageStore(rtHdrOut, coord, vec4(1.0, 1.0, 1.0, 1.0));
+        else imageStore(rtHdrOut, coord, vec4(hdr, 1.0));
+        return;
+    }
+
+    vec4 albedoAO = texelFetch(gbAlbedoAO, coord, 0);
+    vec4 normalRough = texelFetch(gbNormalRough, coord, 0);
+    vec4 metalEmissive = texelFetch(gbMetalEmissive, coord, 0);
+
+    vec3 albedo = albedoAO.rgb;
+    float ao = albedoAO.a;
+    vec3 N = normalize(normalRough.rgb);
+    float roughness = clamp(normalRough.a, 0.04, 1.0);
+    float metallic = clamp(metalEmissive.a, 0.0, 1.0);
+
+    vec2 uv = (vec2(coord) + 0.5) * pc.screenParams.zw;
+    vec2 ndc = uv * 2.0 - 1.0;
+    vec4 worldH = camera.invViewProj * vec4(ndc, depth, 1.0);
+    vec3 worldPos = worldH.xyz / worldH.w;
+    vec3 V = normalize(camera.cameraPos.xyz - worldPos);
+    vec3 F0 = mix(vec3(0.04), albedo, metallic);
+
+    vec3 sunDir = normalize(vec3(0.4, 1.0, 0.3));
+    vec3 sunRadiance = vec3(0.0);
+    bool hasSun = false;
+    if(lightsUBO.numLights > 0 && lightsUBO.lights[0].position.w == 0.0) {
+        sunDir = normalize(-lightsUBO.lights[0].direction.xyz);
+        sunRadiance = lightsUBO.lights[0].color.rgb * lightsUBO.lights[0].color.a;
+        hasSun = true;
+    }
+
+    float noise = ign(vec2(coord), pc.frameIndex);
+    float noise2 = ign(vec2(coord) + vec2(37.0, 17.0), pc.frameIndex + 13u);
+
+    // 1. Hardware RT Soft Shadows (area-light cone around directional sun)
+    float rtShadowVis = 1.0;
+    if((pc.flags & 1u) != 0u && hasSun && camera.shadowsEnabled != 0) {
+        float NdotL = dot(N, sunDir);
+        if(NdotL <= 0.0) {
+            rtShadowVis = 0.0;
+        } else {
+            vec3 T, B;
+            buildOrthonormalBasis(sunDir, T, B);
+            uint samples = max(pc.shadowSamples, 1u);
+            float unoccluded = 0.0;
+            for(uint s = 0u; s < samples; ++s) {
+                float r = sqrt((float(s) + 0.5) / float(samples)) * pc.sunAngularRadius;
+                float theta = float(s) * GOLDEN_ANGLE + noise * 2.0 * PI;
+                vec3 rayDir = normalize(sunDir + (T * cos(theta) + B * sin(theta)) * r);
+                if(!traceShadowRay(worldPos + N * 0.006, rayDir, 80.0)) {
+                    unoccluded += 1.0;
+                }
+            }
+            rtShadowVis = unoccluded / float(samples);
+        }
+
+        // Refine shadowed penumbra contact without double-darkening already shadowed pixels
+        float contactFactor = mix(0.65, 1.0, rtShadowVis);
+        hdr *= contactFactor;
+    }
+
+    // 2. Hardware RT Glossy Reflections (GGX importance-sampled single-bounce)
+    vec3 rtReflColor = vec3(0.0);
+    if((pc.flags & 2u) != 0u && roughness <= pc.maxRoughness) {
+        vec3 R = sampleGGXDirection(N, V, roughness, vec2(noise, noise2));
+        if(dot(R, N) <= 0.0) R = reflect(-V, N);
+
+        rtReflColor = shadeReflectionRay(worldPos + N * 0.006, R, sunDir, sunRadiance, roughness,
+                                         hasSun && camera.shadowsEnabled != 0);
+
+        // Compute existing IBL specular contribution from deferred_lighting.frag and replace cleanly
+        float NdotV = max(dot(N, V), 0.0);
+        vec3 F_ibl = F0 + (max(vec3(1.0 - roughness), F0) - F0) * pow(clamp(1.0 - NdotV, 0.0, 1.0), 5.0);
+        vec2 brdf = texture(brdfTable, vec2(NdotV, roughness)).rg;
+        vec3 specWeight = (F_ibl * brdf.x + brdf.y) * ao;
+
+        float maxLod = float(max(textureQueryLevels(reflectionMap) - 1, 0));
+        vec3 iblSpec = textureLod(reflectionMap, reflect(-V, N), roughness * maxLod).rgb * specWeight;
+        vec3 rtSpec = rtReflColor * specWeight;
+
+        float roughFade = 1.0 - smoothstep(pc.maxRoughness * 0.7, pc.maxRoughness, roughness);
+        float blend = clamp(roughFade * pc.reflectionStrength, 0.0, 1.0);
+        hdr = max(vec3(0.0), hdr - iblSpec * blend) + rtSpec * blend;
+    }
+
+    // 3. Hardware RT Ambient Occlusion (RTAO cosine-weighted hemisphere)
+    float rtAoVis = 1.0;
+    if((pc.flags & 4u) != 0u) {
+        vec3 T, B;
+        buildOrthonormalBasis(N, T, B);
+        float phi = 2.0 * PI * noise;
+        float cosTheta = sqrt(1.0 - noise2);
+        float sinTheta = sqrt(noise2);
+        vec3 aoDir = normalize(T * (cos(phi) * sinTheta) + B * (sin(phi) * sinTheta) + N * cosTheta);
+        if(traceShadowRay(worldPos + N * 0.005, aoDir, pc.aoRadius)) {
+            rtAoVis = 0.25;
+        }
+        hdr *= rtAoVis;
+    }
+
+    if(pc.debugMode == 1u) {
+        imageStore(rtHdrOut, coord, vec4(rtReflColor, 1.0));
+    } else if(pc.debugMode == 2u) {
+        imageStore(rtHdrOut, coord, vec4(vec3(rtShadowVis), 1.0));
+    } else if(pc.debugMode == 3u) {
+        imageStore(rtHdrOut, coord, vec4(vec3(rtAoVis), 1.0));
+    } else {
+        imageStore(rtHdrOut, coord, vec4(hdr, 1.0));
+    }
+}

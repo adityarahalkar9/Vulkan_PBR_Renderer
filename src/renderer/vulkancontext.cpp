@@ -414,9 +414,52 @@ namespace vpbr {
         VK_CHECK(vkEnumerateDeviceExtensionProperties(physicalDevice, nullptr, &extensionCount, nullptr), "Device extensions");
         std::vector<VkExtensionProperties> available(extensionCount);
         VK_CHECK(vkEnumerateDeviceExtensionProperties(physicalDevice, nullptr, &extensionCount, available.data()), "Device extensions");
+        bool hasASExt = false, hasRQExt = false, hasDefHostExt = false;
         for(const auto& ext : available) {
             if(std::strcmp(ext.extensionName, "VK_KHR_portability_subset") == 0)
                 deviceExtensions.push_back("VK_KHR_portability_subset");
+            if(std::strcmp(ext.extensionName, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) == 0) hasASExt = true;
+            if(std::strcmp(ext.extensionName, VK_KHR_RAY_QUERY_EXTENSION_NAME) == 0) hasRQExt = true;
+            if(std::strcmp(ext.extensionName, VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME) == 0) hasDefHostExt = true;
+        }
+
+        VkPhysicalDeviceAccelerationStructureFeaturesKHR supportedAS{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR
+        };
+        VkPhysicalDeviceRayQueryFeaturesKHR supportedRQ{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR
+        };
+        VkPhysicalDeviceAccelerationStructureFeaturesKHR enableAS{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR
+        };
+        VkPhysicalDeviceRayQueryFeaturesKHR enableRQ{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR
+        };
+
+        rayTracingEnabled = false;
+        if(hasASExt && hasRQExt && hasDefHostExt) {
+            supportedAS.pNext = &supportedRQ;
+            VkPhysicalDeviceFeatures2 rtFeat2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+            rtFeat2.pNext = &supportedAS;
+            vkGetPhysicalDeviceFeatures2(physicalDevice, &rtFeat2);
+            if(supportedAS.accelerationStructure && supportedRQ.rayQuery) {
+                rayTracingEnabled = true;
+                deviceExtensions.push_back(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
+                deviceExtensions.push_back(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME);
+                deviceExtensions.push_back(VK_KHR_RAY_QUERY_EXTENSION_NAME);
+                enableAS.accelerationStructure = VK_TRUE;
+                enableRQ.rayQuery = VK_TRUE;
+                enableAS.pNext = &enableRQ;
+                feat14.pNext = &enableAS;
+
+                VkPhysicalDeviceAccelerationStructurePropertiesKHR asProps{
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR
+                };
+                VkPhysicalDeviceProperties2 asProps2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+                asProps2.pNext = &asProps;
+                vkGetPhysicalDeviceProperties2(physicalDevice, &asProps2);
+                asScratchAlignment = std::max<uint32_t>(256u, asProps.minAccelerationStructureScratchOffsetAlignment);
+            }
         }
 
         VkDeviceCreateInfo ci{};
@@ -434,10 +477,29 @@ namespace vpbr {
         vkGetDeviceQueue(device, presentQueueFamily, 0, &presentQueue);
         vkGetDeviceQueue(device, transferQueueFamily, 0, &transferQueue);
 
-        LOG_INFO("Vulkan 1.4 device created (GQ:%u PQ:%u TQ:%u, aniso:%.0fx, pushDesc:on, localRead:on, hostImgCopy:%s, bindless:%u, indirectCount:%s)",
+        if(rayTracingEnabled) {
+            vkGetAccelerationStructureBuildSizesKHR = reinterpret_cast<PFN_vkGetAccelerationStructureBuildSizesKHR>(
+                vkGetDeviceProcAddr(device, "vkGetAccelerationStructureBuildSizesKHR"));
+            vkCreateAccelerationStructureKHR = reinterpret_cast<PFN_vkCreateAccelerationStructureKHR>(
+                vkGetDeviceProcAddr(device, "vkCreateAccelerationStructureKHR"));
+            vkDestroyAccelerationStructureKHR = reinterpret_cast<PFN_vkDestroyAccelerationStructureKHR>(
+                vkGetDeviceProcAddr(device, "vkDestroyAccelerationStructureKHR"));
+            vkCmdBuildAccelerationStructuresKHR = reinterpret_cast<PFN_vkCmdBuildAccelerationStructuresKHR>(
+                vkGetDeviceProcAddr(device, "vkCmdBuildAccelerationStructuresKHR"));
+            vkGetAccelerationStructureDeviceAddressKHR = reinterpret_cast<PFN_vkGetAccelerationStructureDeviceAddressKHR>(
+                vkGetDeviceProcAddr(device, "vkGetAccelerationStructureDeviceAddressKHR"));
+            if(!vkGetAccelerationStructureBuildSizesKHR || !vkCreateAccelerationStructureKHR ||
+               !vkDestroyAccelerationStructureKHR || !vkCmdBuildAccelerationStructuresKHR ||
+               !vkGetAccelerationStructureDeviceAddressKHR) {
+                rayTracingEnabled = false;
+            }
+        }
+
+        LOG_INFO("Vulkan 1.4 device created (GQ:%u PQ:%u TQ:%u, aniso:%.0fx, pushDesc:on, localRead:on, hostImgCopy:%s, bindless:%u, indirectCount:%s, rt:%s)",
                  graphicsQueueFamily, presentQueueFamily, transferQueueFamily,
                  maxAnisotropy, hostImageCopyEnabled ? "on" : "off",
-                 maxBindlessTextures, indirectCountEnabled ? "on" : "off");
+                 maxBindlessTextures, indirectCountEnabled ? "on" : "off",
+                 rayTracingEnabled ? "on" : "off");
     }
 
     void VulkanContext::createCommandPools() {

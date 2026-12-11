@@ -1,6 +1,7 @@
 #include "renderer/debug_ui.h"
 #include "renderer/gpu_timer.h"
 #include "renderer/post_process.h"
+#include "renderer/ray_tracing.h"
 #include "renderer/swapchain.h"
 #include "renderer/vulkancontext.h"
 #include "scene/scene.h"
@@ -150,7 +151,38 @@ namespace vpbr {
             }
 
             ImGui::Separator();
-            if(ImGui::CollapsingHeader("Phase 4: Post-Processing Stack", ImGuiTreeNodeFlags_DefaultOpen)) {
+            if(ImGui::CollapsingHeader("Phase 5: Hardware Ray Tracing (VK_KHR_ray_query)", ImGuiTreeNodeFlags_DefaultOpen)) {
+                if(!state.rtSupported) {
+                    ImGui::TextDisabled("Hardware RT not supported on this GPU (CSM/IBL fallback)");
+                } else if(auto* rt = state.rtSettings) {
+                    ImGui::Text("BVH: %u BLAS, %u TLAS instances", state.rtBlasCount, state.rtTlasInstances);
+                    ImGui::Checkbox("Enable Hardware Ray Tracing", &rt->enabled);
+                    if(rt->enabled) {
+                        ImGui::Checkbox("RT Soft Shadows", &rt->rtShadows);
+                        if(rt->rtShadows) {
+                            ImGui::SliderInt("RT Shadow Rays", &rt->rtShadowSamples, 1, 4);
+                            ImGui::SliderFloat("Sun Angular Radius", &rt->rtSunAngularRadius, 0.0f, 0.08f, "%.3f");
+                        }
+                        ImGui::Checkbox("RT Glossy Reflections", &rt->rtReflections);
+                        if(rt->rtReflections) {
+                            ImGui::SliderFloat("RT Max Roughness", &rt->rtMaxRoughness, 0.05f, 1.0f, "%.2f");
+                            ImGui::SliderFloat("RT Reflection Strength", &rt->rtReflectionStrength, 0.0f, 1.5f, "%.2f");
+                        }
+                        ImGui::Checkbox("RT Ambient Occlusion (RTAO)", &rt->rtAO);
+                        if(rt->rtAO) {
+                            ImGui::SliderFloat("RTAO Radius", &rt->rtAoRadius, 0.25f, 4.0f, "%.2f m");
+                        }
+                        static constexpr std::array<const char*, 4> rtDebugLabels = {
+                            "Composite", "RT Reflections Only", "RT Shadows Only", "RTAO Only"
+                        };
+                        ImGui::Combo("RT Inspect", &rt->debugMode,
+                                     rtDebugLabels.data(), static_cast<int>(rtDebugLabels.size()));
+                    }
+                }
+            }
+
+            ImGui::Separator();
+            if(ImGui::CollapsingHeader("Phase 4: Post-Processing Stack")) {
                 if(auto* ps = state.postSettings) {
                     ImGui::Checkbox("GTAO (Screen-Space AO)", &ps->gtaoEnabled);
                     if(ps->gtaoEnabled) {

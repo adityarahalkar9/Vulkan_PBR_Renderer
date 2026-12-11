@@ -41,8 +41,17 @@ namespace vpbr {
         bool hostImageCopyEnabled = false;
         bool bindlessEnabled = false;
         bool indirectCountEnabled = false;
+        bool rayTracingEnabled = false;
+        uint32_t asScratchAlignment = 256;
         uint32_t maxBindlessTextures = 4096;
         float maxAnisotropy = 1.0f;
+
+        // Phase 5: Dynamically loaded KHR Acceleration Structure entrypoints
+        PFN_vkGetAccelerationStructureBuildSizesKHR vkGetAccelerationStructureBuildSizesKHR = nullptr;
+        PFN_vkCreateAccelerationStructureKHR        vkCreateAccelerationStructureKHR = nullptr;
+        PFN_vkDestroyAccelerationStructureKHR       vkDestroyAccelerationStructureKHR = nullptr;
+        PFN_vkCmdBuildAccelerationStructuresKHR     vkCmdBuildAccelerationStructuresKHR = nullptr;
+        PFN_vkGetAccelerationStructureDeviceAddressKHR vkGetAccelerationStructureDeviceAddressKHR = nullptr;
 
         VkDebugUtilsMessengerEXT debugMessenger = VK_NULL_HANDLE;
 
